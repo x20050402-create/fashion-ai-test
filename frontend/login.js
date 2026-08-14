@@ -27,7 +27,7 @@ async function handleLogin(event) {
       throw new Error(data.detail || "登录失败，请检查用户名和密码。");
     }
 
-    window.location.href = "/";
+    window.location.href = data.user?.is_admin ? "/admin" : "/";
   } catch (error) {
     setLoginError(error.message || "登录失败，请稍后重试。");
   } finally {
