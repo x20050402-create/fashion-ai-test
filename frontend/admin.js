@@ -115,11 +115,19 @@ function actionCell(user) {
   const creditsInput = adminInput("number", "次数");
   creditsInput.step = "1";
   const addButton = adminButton("加额度", async () => {
-    await runAction(`/api/admin/users/${user.id}/credits`, { amount: Number(creditsInput.value || 0) }, "额度已增加。");
+    const amount = getCreditAdjustmentAmount(creditsInput, user, "add");
+    if (amount === null) {
+      return;
+    }
+    await runAction(`/api/admin/users/${user.id}/credits`, { amount }, "额度已增加。");
     creditsInput.value = "";
   });
   const subtractButton = adminButton("减额度", async () => {
-    await runAction(`/api/admin/users/${user.id}/credits`, { amount: -Number(creditsInput.value || 0) }, "额度已减少。");
+    const amount = getCreditAdjustmentAmount(creditsInput, user, "subtract");
+    if (amount === null) {
+      return;
+    }
+    await runAction(`/api/admin/users/${user.id}/credits`, { amount }, "额度已减少。");
     creditsInput.value = "";
   });
 
@@ -173,6 +181,37 @@ async function runAction(url, payload, successMessage) {
   } catch (error) {
     setAdminMessage(error.message || "操作失败。", "error");
   }
+}
+
+function getCreditAdjustmentAmount(input, user, action) {
+  const rawValue = input.value.trim();
+  if (!rawValue) {
+    setAdminMessage(input.validity?.badInput ? "请输入有效的额度数值。" : "请输入额度。", "error");
+    return null;
+  }
+
+  const value = Number(rawValue);
+  if (!Number.isFinite(value)) {
+    setAdminMessage("请输入有效的额度数值。", "error");
+    return null;
+  }
+
+  if (!Number.isInteger(value)) {
+    setAdminMessage("额度必须为整数。", "error");
+    return null;
+  }
+
+  if (value <= 0) {
+    setAdminMessage("请输入有效的额度数值。", "error");
+    return null;
+  }
+
+  if (action === "subtract" && Number(user.remaining_credits) - value < 0) {
+    setAdminMessage("剩余额度不能小于 0。", "error");
+    return null;
+  }
+
+  return action === "subtract" ? -value : value;
 }
 
 async function postJson(url, payload) {
