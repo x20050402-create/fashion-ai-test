@@ -1,20 +1,25 @@
+import os
 from sqlite3 import IntegrityError
 
 from backend.auth import hash_password
 from backend.database import create_user, default_expire_at, get_database_path, get_user_by_username, init_db
 
 
+ADMIN_INITIAL_PASSWORD = os.environ["ADMIN_INITIAL_PASSWORD"]
+SHOP001_INITIAL_PASSWORD = os.environ["SHOP001_INITIAL_PASSWORD"]
+
+
 DEFAULT_USERS = [
     {
         "username": "admin",
-        "password": "Admin@12345",
+        "password": ADMIN_INITIAL_PASSWORD,
         "remaining_credits": 100,
         "plan": "admin-test",
         "is_admin": True,
     },
     {
         "username": "shop001",
-        "password": "Shop@12345",
+        "password": SHOP001_INITIAL_PASSWORD,
         "remaining_credits": 30,
         "plan": "trial",
         "is_admin": False,
@@ -46,7 +51,7 @@ def main() -> None:
         except IntegrityError:
             print(f"已存在，跳过: {username}")
         else:
-            print(f"已创建: {username} / {account['password']}")
+            print(f"已创建: {username}")
 
 
 if __name__ == "__main__":
