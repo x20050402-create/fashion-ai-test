@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>管理员后台 - AI 服装电商智能生成助手</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <main class="page-shell admin-shell">
+      <section class="workspace" aria-labelledby="admin-title">
+        <div class="top-bar">
+          <div class="header-block">
+            <p class="eyebrow">阶段 2.5-C 管理员后台</p>
+            <h1 id="admin-title">用户账号管理</h1>
+          </div>
+          <section class="account-panel" aria-label="管理员账号">
+            <p>当前管理员：<strong id="admin-username">加载中...</strong></p>
+            <button id="admin-logout-button" class="secondary-button" type="button">退出登录</button>
+          </section>
+        </div>
+
+        <section class="admin-panel" aria-labelledby="create-user-title">
+          <h2 id="create-user-title">创建普通用户</h2>
+          <form id="create-user-form" class="admin-form">
+            <label class="text-field" for="new-username">
+              <span>用户名</span>
+              <input id="new-username" name="username" type="text" required />
+            </label>
+            <label class="text-field" for="new-password">
+              <span>密码</span>
+              <input id="new-password" name="password" type="password" required />
+            </label>
+            <label class="text-field" for="new-credits">
+              <span>剩余次数</span>
+              <input id="new-credits" name="remaining_credits" type="number" min="0" value="30" required />
+            </label>
+            <label class="text-field" for="new-plan">
+              <span>套餐</span>
+              <input id="new-plan" name="plan" type="text" value="basic" required />
+            </label>
+            <label class="text-field" for="new-expire-at">
+              <span>到期时间（北京时间）</span>
+              <input id="new-expire-at" name="expire_at" type="datetime-local" required />
+            </label>
+            <button class="primary-button" type="submit">创建用户</button>
+          </form>
+        </section>
+
+        <section class="admin-panel" aria-labelledby="user-list-title">
+          <div class="section-heading-row">
+            <h2 id="user-list-title">用户列表</h2>
+            <button id="refresh-users-button" class="secondary-button" type="button">刷新</button>
+          </div>
+          <p id="admin-message" class="status-text" aria-live="polite"></p>
+          <div class="admin-table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>用户名</th>
+                  <th>剩余次数</th>
+                  <th>套餐</th>
+                  <th>到期时间</th>
+                  <th>状态</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="users-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/admin.js" defer></script>
+  </body>
+</html>

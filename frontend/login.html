@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>登录 - AI 服装电商智能生成助手</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <main class="login-shell">
+      <section class="login-panel" aria-labelledby="login-title">
+        <div class="header-block">
+          <p class="eyebrow">账号登录</p>
+          <h1 id="login-title">AI 服装电商智能生成助手</h1>
+        </div>
+
+        <form id="login-form" class="login-form">
+          <label class="text-field" for="username">
+            <span>用户名</span>
+            <input id="username" name="username" type="text" autocomplete="username" required />
+          </label>
+
+          <label class="text-field" for="password">
+            <span>密码</span>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+          </label>
+
+          <p id="login-error" class="form-error" role="alert" hidden></p>
+          <button id="login-button" class="primary-button" type="submit">登录</button>
+        </form>
+      </section>
+    </main>
+
+    <script src="/static/login.js" defer></script>
+  </body>
+</html>
