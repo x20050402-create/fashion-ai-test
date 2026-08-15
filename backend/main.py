@@ -1,10 +1,12 @@
 import html
 import logging
+import os
 import re
 from sqlite3 import IntegrityError
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -64,6 +66,12 @@ IMAGE_PROXY_SOURCE_HOSTS = {"s.coze.cn"}
 IMAGE_PROXY_FINAL_HOST_SUFFIX = ".byteimg.com"
 IMAGE_PROXY_FINAL_HOST = "byteimg.com"
 IMAGE_PROXY_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+GENERATED_IMAGE_EXTENSIONS = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
@@ -106,6 +114,10 @@ class ImageProxyError(RuntimeError):
     def __init__(self, message: str, status_code: int = status.HTTP_502_BAD_GATEWAY) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class ImagePersistenceError(RuntimeError):
+    pass
 
 
 @app.on_event("startup")
@@ -185,6 +197,30 @@ async def image_proxy(
         content=image_bytes,
         media_type=content_type,
         headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/generated-images/{filename}")
+async def generated_image(
+    filename: str,
+    current_user: User = Depends(require_current_user),
+) -> FileResponse:
+    if not _is_safe_generated_image_filename(filename):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
+
+    user_dir = _generated_images_user_dir(current_user.id)
+    image_path = (user_dir / filename).resolve()
+    if image_path.parent != user_dir.resolve() or not image_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
+
+    content_type = _content_type_from_generated_filename(filename)
+    if not content_type:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
+
+    return FileResponse(
+        image_path,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 
@@ -449,6 +485,14 @@ async def generate(
             logger.warning("Generation result is incomplete; credits were not deducted.")
             raise CozeWorkflowError("Coze workflow result is incomplete.")
 
+        saved_image_urls = await _persist_generated_images(
+            result["images"][:4],
+            user_id=current_user.id,
+        )
+        result["images"] = saved_image_urls
+        for index, image_url in enumerate(saved_image_urls, start=1):
+            result[f"data{index}"] = image_url
+
         updated_user = decrement_remaining_credit(current_user.id)
         if updated_user is None:
             logger.warning("Credit deduction failed for user_id=%s", current_user.id)
@@ -466,6 +510,9 @@ async def generate(
     except CozeWorkflowError as exc:
         logger.warning("Workflow generation failed: %s", exc)
         raise HTTPException(status_code=502, detail="AI生成失败，请稍后重试。") from exc
+    except ImagePersistenceError as exc:
+        logger.warning("Generated image persistence failed: %s", exc)
+        raise HTTPException(status_code=502, detail="图片保存失败，请稍后重试。") from exc
     except TimeoutError as exc:
         logger.warning("Generation timed out: %s", exc)
         raise HTTPException(
@@ -512,6 +559,115 @@ def _require_generation_allowed(user_id: int) -> User:
 
 def _is_admin_user(user: User) -> bool:
     return bool(user.is_admin)
+
+
+async def _persist_generated_images(source_urls: list[str], user_id: int) -> list[str]:
+    if len(source_urls) < 4:
+        raise ImagePersistenceError("Expected 4 generated image URLs before persistence.")
+
+    user_dir = _generated_images_user_dir(user_id)
+    task_id = uuid4().hex
+    saved_paths: list[Path] = []
+    saved_urls: list[str] = []
+
+    try:
+        user_dir.mkdir(parents=True, exist_ok=True)
+        for index, source_url in enumerate(source_urls[:4], start=1):
+            image_name = f"data{index}"
+            try:
+                logger.info("%s resolve started", image_name)
+                image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
+            except Exception as exc:
+                logger.warning(
+                    "%s download failed: error_type=%s error=%r",
+                    image_name,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise ImagePersistenceError(f"{image_name} download failed.") from exc
+
+            logger.info(
+                "%s downloaded: content_type=%s bytes=%s",
+                image_name,
+                content_type,
+                len(image_bytes),
+            )
+
+            extension = GENERATED_IMAGE_EXTENSIONS.get(content_type)
+            if not extension:
+                raise ImagePersistenceError(f"{image_name} unsupported content type: {content_type}")
+
+            filename = f"{task_id}_{index}{extension}"
+            image_path = user_dir / filename
+            try:
+                image_path.write_bytes(image_bytes)
+            except OSError as exc:
+                logger.warning(
+                    "%s save failed: path=%s error_type=%s error=%r",
+                    image_name,
+                    image_path,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise ImagePersistenceError(f"{image_name} save failed.") from exc
+
+            saved_paths.append(image_path)
+            saved_urls.append(f"/api/generated-images/{filename}")
+            logger.info("%s saved: path=%s", image_name, image_path)
+    except Exception as exc:
+        _cleanup_incomplete_generated_images(saved_paths)
+        if isinstance(exc, ImagePersistenceError):
+            raise
+        logger.warning(
+            "Generated image save failed: user_id=%s error_type=%s error=%r",
+            user_id,
+            type(exc).__name__,
+            exc,
+        )
+        raise ImagePersistenceError("Generated image save failed.") from exc
+
+    if len(saved_urls) != 4:
+        _cleanup_incomplete_generated_images(saved_paths)
+        raise ImagePersistenceError("Not all generated images were saved.")
+
+    return saved_urls
+
+
+def _generated_images_root() -> Path:
+    volume_mount_path = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if volume_mount_path:
+        return Path(volume_mount_path) / "generated_images"
+    return BASE_DIR / "storage" / "generated_images"
+
+
+def _generated_images_user_dir(user_id: int) -> Path:
+    return _generated_images_root() / str(user_id)
+
+
+def _is_safe_generated_image_filename(filename: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{32}_[1-4]\.(?:jpg|png|webp|gif)", filename))
+
+
+def _content_type_from_generated_filename(filename: str) -> str:
+    return {
+        ".jpg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(Path(filename).suffix.lower(), "")
+
+
+def _cleanup_incomplete_generated_images(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Failed to cleanup incomplete generated image: path=%s error_type=%s error=%r",
+                path,
+                type(exc).__name__,
+                exc,
+            )
 
 
 async def _fetch_trusted_image(source_url: str, image_name: str) -> tuple[bytes, str]:
