@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import os
@@ -76,6 +77,8 @@ IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
 }
+GENERATION_POLL_STATUSES = {"pending", "running", "success", "failed"}
+GENERATION_TASKS: dict[str, dict] = {}
 
 app = FastAPI(title="AI服装电商智能生成助手 V0.1")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -461,6 +464,54 @@ async def admin_update_status(
     return {"success": True, "user": public_user(user) | {"created_at": user.created_at}}
 
 
+@app.post("/api/generate-task")
+async def create_generate_task(
+    front_image: UploadFile | None = File(None),
+    back_image: UploadFile | None = File(None),
+    current_user: User = Depends(require_current_user),
+) -> dict:
+    _require_generation_allowed(current_user.id)
+
+    front_data = await _read_image(front_image, "请上传服装正面图。")
+    back_data = await _read_image(back_image, "请上传服装背面图。") if back_image else None
+
+    task_id = uuid4().hex
+    GENERATION_TASKS[task_id] = {
+        "task_id": task_id,
+        "user_id": current_user.id,
+        "status": "pending",
+        "detail": "",
+        "result": None,
+    }
+    asyncio.create_task(_run_generate_task(task_id, current_user.id, front_data, back_data))
+    return {"success": True, "task_id": task_id, "status": "pending"}
+
+
+@app.get("/api/generate-task/{task_id}")
+async def get_generate_task(
+    task_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict:
+    task = GENERATION_TASKS.get(task_id)
+    if task is None or task.get("user_id") != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="生成任务不存在。")
+
+    task_status = task.get("status")
+    if task_status not in GENERATION_POLL_STATUSES:
+        task_status = "failed"
+
+    response = {
+        "success": True,
+        "task_id": task_id,
+        "status": task_status,
+    }
+    if task_status == "success" and isinstance(task.get("result"), dict):
+        response.update(task["result"])
+    elif task_status == "failed":
+        response["detail"] = task.get("detail") or "生成失败，请稍后重试。"
+    return response
+
+
 @app.post("/api/generate")
 async def generate(
     front_image: UploadFile | None = File(None),
@@ -559,6 +610,90 @@ def _require_generation_allowed(user_id: int) -> User:
 
 def _is_admin_user(user: User) -> bool:
     return bool(user.is_admin)
+
+
+async def _run_generate_task(
+    task_id: str,
+    user_id: int,
+    front_data: UploadedFileData,
+    back_data: UploadedFileData | None,
+) -> None:
+    task = GENERATION_TASKS.get(task_id)
+    if task is None:
+        return
+
+    task["status"] = "running"
+    logger.info("Generation task started: task_id=%s user_id=%s", task_id, user_id)
+
+    try:
+        _require_generation_allowed(user_id)
+
+        front_file_id = await upload_file(front_data, image_name="front_image")
+        back_file_id = (
+            await upload_file(back_data, image_name="back_image")
+            if back_data
+            else front_file_id
+        )
+        result = await run_workflow(front_file_id, back_file_id)
+
+        if not _is_complete_generation_success(result):
+            logger.warning("Generation task result is incomplete: task_id=%s", task_id)
+            raise CozeWorkflowError("Coze workflow result is incomplete.")
+
+        saved_image_urls = await _persist_generated_images(
+            result["images"][:4],
+            user_id=user_id,
+        )
+        result["images"] = saved_image_urls
+        for index, image_url in enumerate(saved_image_urls, start=1):
+            result[f"data{index}"] = image_url
+
+        updated_user = decrement_remaining_credit(user_id)
+        if updated_user is None:
+            logger.warning("Generation task credit deduction failed: task_id=%s user_id=%s", task_id, user_id)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="生成已完成，但额度扣减失败，请联系工作人员核对。",
+            )
+
+        result["user"] = public_user(updated_user)
+        result["remaining_credits"] = updated_user.remaining_credits
+        marketing = result.get("marketing")
+        if isinstance(marketing, dict):
+            result.update(marketing)
+
+        task["status"] = "success"
+        task["result"] = result
+        task["detail"] = ""
+        logger.info("Generation task succeeded: task_id=%s user_id=%s", task_id, user_id)
+    except Exception as exc:
+        task["status"] = "failed"
+        task["detail"] = _generation_task_error_message(exc)
+        task["result"] = None
+        logger.warning(
+            "Generation task failed: task_id=%s user_id=%s error_type=%s error=%r",
+            task_id,
+            user_id,
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _generation_task_error_message(exc: Exception) -> str:
+    if isinstance(exc, HTTPException):
+        detail = exc.detail
+        return str(detail) if detail else "生成失败，请稍后重试。"
+    if isinstance(exc, ImagePersistenceError):
+        return "图片保存失败，请稍后重试。"
+    if isinstance(exc, TimeoutError):
+        return "生成时间较长或请求超时，请稍后重试。"
+    if isinstance(exc, CozeUploadError):
+        return "图片上传失败，请稍后重试。"
+    if isinstance(exc, CozeWorkflowError):
+        return "AI生成失败，请稍后重试。"
+    if isinstance(exc, CozeConfigError):
+        return "服务端配置不完整，请检查环境变量。"
+    return "生成失败，请稍后重试。"
 
 
 async def _persist_generated_images(source_urls: list[str], user_id: int) -> list[str]:

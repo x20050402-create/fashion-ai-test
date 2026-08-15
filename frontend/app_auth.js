@@ -18,6 +18,7 @@ const currentStatus = document.querySelector("#current-status");
 const logoutButton = document.querySelector("#logout-button");
 
 const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
+const generateTaskPollMs = 2500;
 
 loadCurrentUser();
 frontInput.addEventListener("change", () => updatePreview(frontInput, frontPreview, frontFileName));
@@ -151,21 +152,9 @@ async function handleSubmit(event) {
   result.textContent = "生成中，请保持页面打开。";
 
   try {
-    const response = await fetch("/api/generate", {
-      method: "POST",
-      body: formData,
-    });
-
-    const data = await response.json().catch(() => ({}));
-
-    if (response.status === 401) {
-      window.location.href = "/login";
-      return;
-    }
-
-    if (!response.ok || !data.success) {
-      throw new Error(data.detail || "生成失败，请稍后重试。");
-    }
+    const task = await submitGenerateTask(formData);
+    setStatus("生成任务已提交，正在生成...", "loading");
+    const data = await pollGenerateTask(task.task_id);
 
     renderMeta(data);
     if (data.user) {
@@ -187,6 +176,68 @@ async function handleSubmit(event) {
   } finally {
     setLoading(false);
   }
+}
+
+async function submitGenerateTask(formData) {
+  let response;
+  try {
+    response = await fetch("/api/generate-task", {
+      method: "POST",
+      body: formData,
+    });
+  } catch {
+    throw new Error("生成任务提交失败，请检查网络后重试。");
+  }
+
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401) {
+    window.location.href = "/login";
+    throw new Error("请先登录后再使用。");
+  }
+  if (!response.ok || !data.success || !data.task_id) {
+    throw new Error(data.detail || "生成任务提交失败，请稍后重试。");
+  }
+  return data;
+}
+
+async function pollGenerateTask(taskId) {
+  while (true) {
+    await wait(generateTaskPollMs);
+    try {
+      const response = await fetch(`/api/generate-task/${encodeURIComponent(taskId)}`);
+      const data = await response.json().catch(() => ({}));
+
+      if (response.status === 401) {
+        window.location.href = "/login";
+        throwFatalError("请先登录后再使用。");
+      }
+      if (!response.ok || !data.success) {
+        throwFatalError(data.detail || "获取生成任务状态失败。");
+      }
+      if (data.status === "success") {
+        return data;
+      }
+      if (data.status === "failed") {
+        throwFatalError(data.detail || "生成失败，请稍后重试。");
+      }
+      setStatus(data.status === "pending" ? "生成任务排队中..." : "正在生成，请稍候...", "loading");
+    } catch (error) {
+      if (error.fatal) {
+        throw error;
+      }
+      setStatus("正在生成，网络连接不稳定，继续等待...", "loading");
+    }
+  }
+}
+
+function throwFatalError(message) {
+  const error = new Error(message);
+  error.fatal = true;
+  throw error;
+}
+
+function wait(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function isAllowedImage(file) {
