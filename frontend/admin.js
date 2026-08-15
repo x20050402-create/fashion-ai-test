@@ -5,14 +5,25 @@ const newExpireAtInput = document.querySelector("#new-expire-at");
 const refreshUsersButton = document.querySelector("#refresh-users-button");
 const adminMessage = document.querySelector("#admin-message");
 const usersTableBody = document.querySelector("#users-table-body");
+const ADMIN_MESSAGE_CLEAR_MS = 2500;
+const ADMIN_ERROR_CLEAR_MS = 6000;
+
+let currentAdmin = null;
+let adminMessageTimer = null;
 
 adminLogoutButton.addEventListener("click", handleLogout);
 createUserForm.addEventListener("submit", handleCreateUser);
-refreshUsersButton.addEventListener("click", loadUsers);
+refreshUsersButton.addEventListener("click", () => loadUsers({ showSuccess: true }));
 
 setDefaultExpireAt();
-loadAdmin();
-loadUsers();
+initializeAdminPage();
+
+async function initializeAdminPage() {
+  const isAdmin = await loadAdmin();
+  if (isAdmin) {
+    await loadUsers();
+  }
+}
 
 async function loadAdmin() {
   try {
@@ -20,15 +31,18 @@ async function loadAdmin() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success || !data.user?.is_admin) {
       window.location.href = "/login";
-      return;
+      return false;
     }
+    currentAdmin = data.user;
     adminUsername.textContent = data.user.username || "--";
+    return true;
   } catch {
     window.location.href = "/login";
+    return false;
   }
 }
 
-async function loadUsers() {
+async function loadUsers({ showSuccess = false } = {}) {
   setAdminMessage("正在加载用户...", "loading");
   try {
     const response = await fetch("/api/admin/users");
@@ -37,7 +51,11 @@ async function loadUsers() {
       throw new Error(data.detail || "加载用户失败。");
     }
     renderUsers(data.users || []);
-    setAdminMessage("用户列表已更新。", "success");
+    if (showSuccess) {
+      setAdminMessage("用户列表已更新。", "success");
+    } else {
+      clearAdminMessage();
+    }
   } catch (error) {
     setAdminMessage(error.message || "加载用户失败。", "error");
   }
@@ -58,8 +76,8 @@ async function handleCreateUser(event) {
     await postJson("/api/admin/users", payload);
     createUserForm.reset();
     setDefaultExpireAt();
-    setAdminMessage("用户创建成功。", "success");
     await loadUsers();
+    setAdminMessage("用户创建成功。", "success");
   } catch (error) {
     setAdminMessage(error.message || "创建用户失败。", "error");
   }
@@ -152,6 +170,15 @@ function actionCell(user) {
     expireButton,
     statusButton
   );
+
+  if (canDeleteUser(user)) {
+    const deleteButton = adminButton("删除", async () => {
+      await deleteUser(user);
+    });
+    deleteButton.dataset.action = "delete-user";
+    actions.append(deleteButton);
+  }
+
   cell.appendChild(actions);
   return cell;
 }
@@ -176,11 +203,37 @@ function adminButton(text, onClick) {
 async function runAction(url, payload, successMessage) {
   try {
     await postJson(url, payload);
-    setAdminMessage(successMessage, "success");
     await loadUsers();
+    setAdminMessage(successMessage, "success");
   } catch (error) {
     setAdminMessage(error.message || "操作失败。", "error");
   }
+}
+
+async function deleteUser(user) {
+  const confirmed = window.confirm(`确认删除用户 ${user.username}？删除后该账号将无法继续登录。`);
+  if (!confirmed) {
+    return;
+  }
+
+  try {
+    const response = await fetch(`/api/admin/users/${user.id}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.success) {
+      throw new Error(data.detail || "删除用户失败。");
+    }
+    await loadUsers();
+    setAdminMessage("用户已删除。", "success");
+  } catch (error) {
+    setAdminMessage(error.message || "删除用户失败。", "error");
+  }
+}
+
+function canDeleteUser(user) {
+  if (user.username === "admin") {
+    return false;
+  }
+  return !currentAdmin || Number(user.id) !== Number(currentAdmin.id);
 }
 
 function getCreditAdjustmentAmount(input, user, action) {
@@ -291,6 +344,26 @@ function setDefaultExpireAt() {
 }
 
 function setAdminMessage(message, state) {
+  if (adminMessageTimer) {
+    window.clearTimeout(adminMessageTimer);
+    adminMessageTimer = null;
+  }
+
   adminMessage.textContent = message;
   adminMessage.dataset.state = state;
+
+  const clearAfter =
+    state === "success" ? ADMIN_MESSAGE_CLEAR_MS : state === "error" ? ADMIN_ERROR_CLEAR_MS : 0;
+  if (clearAfter > 0) {
+    adminMessageTimer = window.setTimeout(clearAdminMessage, clearAfter);
+  }
+}
+
+function clearAdminMessage() {
+  if (adminMessageTimer) {
+    window.clearTimeout(adminMessageTimer);
+    adminMessageTimer = null;
+  }
+  adminMessage.textContent = "";
+  delete adminMessage.dataset.state;
 }

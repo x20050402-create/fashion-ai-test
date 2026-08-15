@@ -161,7 +161,7 @@ function renderImages(images, marketing) {
     figure.className = "generated-image-card";
 
     const image = document.createElement("img");
-    image.src = imageUrl;
+    image.src = proxiedImageUrl(imageUrl, index);
     image.alt = `AI生成图片 ${index + 1}`;
     image.loading = "lazy";
     image.referrerPolicy = "no-referrer";
@@ -178,6 +178,14 @@ function renderImages(images, marketing) {
   }
 
   result.replaceChildren(fragment);
+}
+
+function proxiedImageUrl(imageUrl, index) {
+  const params = new URLSearchParams({
+    url: String(imageUrl || ""),
+    index: String(index + 1),
+  });
+  return `/api/image-proxy?${params.toString()}`;
 }
 
 function renderMarketing(marketing) {

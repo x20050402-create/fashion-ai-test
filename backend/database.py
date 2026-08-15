@@ -119,6 +119,15 @@ def list_users() -> list[User]:
     return [user for row in rows if (user := row_to_user(row)) is not None]
 
 
+def delete_user(user_id: int) -> bool:
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "DELETE FROM users WHERE id = ?",
+            (user_id,),
+        )
+    return cursor.rowcount == 1
+
+
 def decrement_remaining_credit(user_id: int) -> User | None:
     now = utc_now_text()
     with get_connection() as connection:

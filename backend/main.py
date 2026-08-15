@@ -1,12 +1,16 @@
+import html
 import logging
+import re
 from sqlite3 import IntegrityError
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -32,6 +36,7 @@ from .database import (
     User,
     adjust_user_credits,
     create_user,
+    delete_user,
     decrement_remaining_credit,
     get_user_by_id,
     get_user_by_username,
@@ -52,6 +57,17 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
+IMAGE_PROXY_TIMEOUT_SECONDS = 15
+IMAGE_PROXY_MAX_BYTES = 20 * 1024 * 1024
+IMAGE_PROXY_MAX_REDIRECTS = 5
+IMAGE_PROXY_SOURCE_HOSTS = {"s.coze.cn"}
+IMAGE_PROXY_FINAL_HOST_SUFFIX = ".byteimg.com"
+IMAGE_PROXY_FINAL_HOST = "byteimg.com"
+IMAGE_PROXY_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+IMAGE_PROXY_HEADERS = {
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
+}
 
 app = FastAPI(title="AI服装电商智能生成助手 V0.1")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -86,6 +102,12 @@ class AdminStatusRequest(BaseModel):
     status: str
 
 
+class ImageProxyError(RuntimeError):
+    def __init__(self, message: str, status_code: int = status.HTTP_502_BAD_GATEWAY) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 @app.on_event("startup")
 async def startup() -> None:
     validate_auth_settings()
@@ -113,12 +135,57 @@ async def admin_page(current_user: User = Depends(require_current_user)):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="只有管理员可以访问后台。",
         )
-    return FileResponse(FRONTEND_DIR / "admin.html")
+    return FileResponse(
+        FRONTEND_DIR / "admin.html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/health")
 async def health() -> dict[str, bool | str]:
     return {"success": True, "status": "ok"}
+
+
+@app.get("/api/image-proxy")
+async def image_proxy(
+    url: str = Query(..., min_length=1),
+    index: int | None = Query(default=None),
+    current_user: User = Depends(require_current_user),
+) -> Response:
+    image_name = f"data{index}" if index in {1, 2, 3, 4} else "unknown"
+    try:
+        image_bytes, content_type = await _fetch_trusted_image(url, image_name)
+    except ImageProxyError as exc:
+        logger.warning(
+            "Image proxy failed: image=%s url=%s reason=%s",
+            image_name,
+            _safe_url_for_log(url),
+            exc,
+        )
+        raise HTTPException(status_code=exc.status_code, detail="图片加载失败，请稍后重试。") from exc
+    except httpx.TimeoutException as exc:
+        logger.warning(
+            "Image proxy timeout: image=%s url=%s error=%s",
+            image_name,
+            _safe_url_for_log(url),
+            exc,
+        )
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail="图片加载超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Image proxy request failed: image=%s url=%s error_type=%s error=%r",
+            image_name,
+            _safe_url_for_log(url),
+            type(exc).__name__,
+            exc,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="图片加载失败，请稍后重试。") from exc
+
+    return Response(
+        content=image_bytes,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @app.post("/api/login")
@@ -184,6 +251,72 @@ def require_admin_user(current_user: User = Depends(require_current_user)) -> Us
 @app.get("/api/admin/users")
 async def admin_users(current_user: User = Depends(require_admin_user)) -> dict:
     return {"success": True, "users": [public_user(user) | {"created_at": user.created_at} for user in list_users()]}
+
+
+@app.delete("/api/admin/users/{user_id}")
+async def admin_delete_user(
+    user_id: int,
+    current_user: User = Depends(require_admin_user),
+) -> dict:
+    target_user = get_user_by_id(user_id)
+    if target_user is None:
+        logger.warning(
+            "Admin user delete failed: target_user_id=%s admin_user_id=%s reason=not_found",
+            user_id,
+            current_user.id,
+        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在。")
+
+    if target_user.id == current_user.id:
+        logger.warning(
+            "Admin user delete blocked: target_user_id=%s admin_user_id=%s reason=current_admin",
+            user_id,
+            current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="不能删除当前正在使用的管理员账号。",
+        )
+
+    if target_user.username == "admin" and target_user.is_admin:
+        logger.warning(
+            "Admin user delete blocked: target_user_id=%s admin_user_id=%s reason=fixed_admin",
+            user_id,
+            current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="不能删除固定管理员账号。",
+        )
+
+    try:
+        deleted = delete_user(user_id)
+    except Exception as exc:
+        logger.exception(
+            "Admin user delete failed: target_user_id=%s admin_user_id=%s",
+            user_id,
+            current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="删除用户失败，请稍后重试。",
+        ) from exc
+
+    if not deleted:
+        logger.warning(
+            "Admin user delete failed: target_user_id=%s admin_user_id=%s reason=delete_missed",
+            user_id,
+            current_user.id,
+        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在。")
+
+    logger.info(
+        "Admin deleted user: target_user_id=%s target_username=%s admin_user_id=%s",
+        target_user.id,
+        target_user.username,
+        current_user.id,
+    )
+    return {"success": True}
 
 
 @app.post("/api/admin/users")
@@ -379,6 +512,171 @@ def _require_generation_allowed(user_id: int) -> User:
 
 def _is_admin_user(user: User) -> bool:
     return bool(user.is_admin)
+
+
+async def _fetch_trusted_image(source_url: str, image_name: str) -> tuple[bytes, str]:
+    _validate_image_proxy_url(source_url)
+    timeout = httpx.Timeout(IMAGE_PROXY_TIMEOUT_SECONDS)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        response = await _get_with_trusted_redirects(client, source_url)
+        _raise_for_bad_proxy_status(response)
+        _raise_for_large_proxy_response(response)
+
+        content_type = _detect_image_content_type(response)
+        if content_type:
+            logger.info(
+                "Image proxy loaded direct image: image=%s url=%s content_type=%s",
+                image_name,
+                _safe_url_for_log(str(response.url)),
+                content_type,
+            )
+            return response.content, content_type
+
+        final_url = _extract_trusted_image_url_from_html(response.text)
+        if not final_url:
+            raise ImageProxyError(
+                "Coze image link did not return an image or a trusted byteimg.com URL. "
+                f"status_code={response.status_code} "
+                f"content_type={response.headers.get('content-type', '')}"
+            )
+
+        logger.info(
+            "Image proxy resolved Coze HTML: image=%s source=%s final=%s",
+            image_name,
+            _safe_url_for_log(source_url),
+            _safe_url_for_log(final_url),
+        )
+        final_response = await _get_with_trusted_redirects(client, final_url)
+        _raise_for_bad_proxy_status(final_response)
+        _raise_for_large_proxy_response(final_response)
+
+        final_content_type = _detect_image_content_type(final_response)
+        if not final_content_type:
+            raise ImageProxyError(
+                "Resolved byteimg.com URL did not return an image. "
+                f"status_code={final_response.status_code} "
+                f"content_type={final_response.headers.get('content-type', '')} "
+                f"final_host={urlparse(str(final_response.url)).hostname}"
+            )
+        return final_response.content, final_content_type
+
+
+async def _get_with_trusted_redirects(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    current_url = url
+    for _ in range(IMAGE_PROXY_MAX_REDIRECTS + 1):
+        _validate_image_proxy_url(current_url)
+        response = await client.get(current_url, headers=IMAGE_PROXY_HEADERS)
+        if not response.is_redirect:
+            return response
+
+        redirect_url = response.headers.get("location")
+        if not redirect_url:
+            raise ImageProxyError("Image redirect response did not include Location header.")
+
+        next_url = str(response.url.join(redirect_url))
+        _validate_image_proxy_url(next_url)
+        logger.info(
+            "Image proxy redirect: status_code=%s content_type=%s from=%s to=%s",
+            response.status_code,
+            response.headers.get("content-type", ""),
+            _safe_url_for_log(str(response.url)),
+            _safe_url_for_log(next_url),
+        )
+        current_url = next_url
+
+    raise ImageProxyError("Image redirect chain is too long.")
+
+
+def _validate_image_proxy_url(value: str) -> None:
+    try:
+        parsed = urlparse(value.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise ImageProxyError("Image URL is invalid.", status.HTTP_400_BAD_REQUEST) from exc
+
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ImageProxyError("Image URL must be an HTTPS URL.", status.HTTP_400_BAD_REQUEST)
+    if parsed.username or parsed.password:
+        raise ImageProxyError("Image URL must not include credentials.", status.HTTP_400_BAD_REQUEST)
+    if port not in (None, 443):
+        raise ImageProxyError("Image URL port is not allowed.", status.HTTP_400_BAD_REQUEST)
+
+    hostname = parsed.hostname.lower()
+    if hostname in IMAGE_PROXY_SOURCE_HOSTS or _is_byteimg_host(hostname):
+        return
+
+    raise ImageProxyError("Image URL host is not allowed.", status.HTTP_400_BAD_REQUEST)
+
+
+def _is_byteimg_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    normalized = hostname.lower()
+    return normalized == IMAGE_PROXY_FINAL_HOST or normalized.endswith(IMAGE_PROXY_FINAL_HOST_SUFFIX)
+
+
+def _raise_for_bad_proxy_status(response: httpx.Response) -> None:
+    if response.status_code >= 400:
+        raise ImageProxyError(
+            f"Image URL returned HTTP {response.status_code}. "
+            f"content_type={response.headers.get('content-type', '')} "
+            f"final_host={urlparse(str(response.url)).hostname}"
+        )
+
+
+def _raise_for_large_proxy_response(response: httpx.Response) -> None:
+    if len(response.content) > IMAGE_PROXY_MAX_BYTES:
+        raise ImageProxyError("Image response is too large.", status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+
+def _detect_image_content_type(response: httpx.Response) -> str:
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type in IMAGE_PROXY_CONTENT_TYPES:
+        return content_type
+
+    content = response.content
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return ""
+
+
+def _extract_trusted_image_url_from_html(value: str) -> str:
+    normalized = _decode_html_link_text(value)
+    for text in (normalized, unquote(normalized)):
+        for candidate in re.findall(r"https://[^\s\"'<>]+", text):
+            image_url = candidate.rstrip(").,;")
+            try:
+                _validate_image_proxy_url(image_url)
+            except ImageProxyError:
+                continue
+            if _is_byteimg_host(urlparse(image_url).hostname):
+                return image_url
+    return ""
+
+
+def _decode_html_link_text(value: str) -> str:
+    normalized = html.unescape(value).replace("\\/", "/")
+    return re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda match: chr(int(match.group(1), 16)),
+        normalized,
+    )
+
+
+def _safe_url_for_log(value: str) -> str:
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return "<invalid-url>"
+    if not parsed.hostname:
+        return "<invalid-url>"
+    return f"{parsed.scheme}://{parsed.hostname}{parsed.path}"
 
 
 def _beijing_input_to_utc_text(value: str) -> str:
