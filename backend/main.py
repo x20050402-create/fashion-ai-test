@@ -18,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
+from .ai.orchestrator import AIOrchestrator
+from .ai.schemas import GenerationImageInput, GenerationRequest
 from .auth import (
     clear_login_cookie,
     get_current_user_optional,
@@ -32,9 +34,6 @@ from .coze_client import (
     CozeConfigError,
     CozeUploadError,
     CozeWorkflowError,
-    UploadedFileData,
-    run_workflow,
-    upload_file,
 )
 from .database import (
     User,
@@ -80,6 +79,7 @@ IMAGE_PROXY_HEADERS = {
 }
 GENERATION_POLL_STATUSES = {"pending", "running", "success", "failed"}
 GENERATION_TASKS: dict[str, dict] = {}
+AI_ORCHESTRATOR = AIOrchestrator()
 
 app = FastAPI(title="AI服装电商智能生成助手 V0.1")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -562,13 +562,7 @@ async def generate(
     back_data = await _read_image(back_image, "请上传服装背面图。") if back_image else None
 
     try:
-        front_file_id = await upload_file(front_data, image_name="front_image")
-        back_file_id = (
-            await upload_file(back_data, image_name="back_image")
-            if back_data
-            else front_file_id
-        )
-        result = await run_workflow(front_file_id, back_file_id)
+        result = await _generate_product_assets(front_data, back_data)
 
         if not _is_complete_generation_success(result):
             logger.warning("Generation result is incomplete; credits were not deducted.")
@@ -653,8 +647,8 @@ def _is_admin_user(user: User) -> bool:
 async def _run_generate_task(
     task_id: str,
     user_id: int,
-    front_data: UploadedFileData,
-    back_data: UploadedFileData | None,
+    front_data: GenerationImageInput,
+    back_data: GenerationImageInput | None,
 ) -> None:
     task = GENERATION_TASKS.get(task_id)
     if task is None:
@@ -666,13 +660,7 @@ async def _run_generate_task(
     try:
         _require_generation_allowed(user_id)
 
-        front_file_id = await upload_file(front_data, image_name="front_image")
-        back_file_id = (
-            await upload_file(back_data, image_name="back_image")
-            if back_data
-            else front_file_id
-        )
-        result = await run_workflow(front_file_id, back_file_id)
+        result = await _generate_product_assets(front_data, back_data)
 
         if not _is_complete_generation_success(result):
             logger.warning("Generation task result is incomplete: task_id=%s", task_id)
@@ -715,6 +703,16 @@ async def _run_generate_task(
             type(exc).__name__,
             exc,
         )
+
+
+async def _generate_product_assets(
+    front_data: GenerationImageInput,
+    back_data: GenerationImageInput | None,
+) -> dict:
+    generation_result = await AI_ORCHESTRATOR.generate_product_assets(
+        GenerationRequest(front_image=front_data, back_image=back_data)
+    )
+    return generation_result.to_api_response()
 
 
 def _generation_task_error_message(exc: Exception) -> str:
@@ -1094,7 +1092,7 @@ def _is_complete_generation_success(result: dict) -> bool:
     )
 
 
-async def _read_image(file: UploadFile | None, missing_message: str) -> UploadedFileData:
+async def _read_image(file: UploadFile | None, missing_message: str) -> GenerationImageInput:
     if not file or not file.filename:
         raise HTTPException(status_code=400, detail=missing_message)
 
@@ -1108,7 +1106,7 @@ async def _read_image(file: UploadFile | None, missing_message: str) -> Uploaded
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail="图片文件过大，请上传 15MB 以内的图片。")
 
-    return UploadedFileData(
+    return GenerationImageInput(
         filename=file.filename,
         content_type=file.content_type or "application/octet-stream",
         data=data,
