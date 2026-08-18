@@ -19,6 +19,8 @@ const logoutButton = document.querySelector("#logout-button");
 
 const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const generateTaskPollMs = 2500;
+let activeGenerateTaskId = "";
+let resultRendered = false;
 
 loadCurrentUser();
 frontInput.addEventListener("change", () => updatePreview(frontInput, frontPreview, frontFileName));
@@ -146,6 +148,8 @@ async function handleSubmit(event) {
 
   setLoading(true);
   setStatus("正在生成，请稍候...", "loading");
+  activeGenerateTaskId = "";
+  resultRendered = false;
   meta.hidden = true;
   meta.textContent = "";
   result.className = "result-empty";
@@ -153,6 +157,7 @@ async function handleSubmit(event) {
 
   try {
     const task = await submitGenerateTask(formData);
+    activeGenerateTaskId = task.task_id;
     setStatus("生成任务已提交，正在生成...", "loading");
     const data = await pollGenerateTask(task.task_id);
 
@@ -163,7 +168,7 @@ async function handleSubmit(event) {
 
     if (Array.isArray(data.images) && data.images.length > 0) {
       setStatus("生成完成。", "success");
-      renderImages(data.images, data.marketing || {});
+      renderImagesOnce(data.images, data.marketing || {}, data.task_id || task.task_id);
     } else {
       setStatus("生成完成，但没有返回图片。", "error");
       result.className = "result-empty";
@@ -215,6 +220,7 @@ async function pollGenerateTask(taskId) {
         throwFatalError(data.detail || "获取生成任务状态失败。");
       }
       if (data.status === "success") {
+        console.info("GENERATION POLLING STOPPED:", { taskId, status: data.status });
         return data;
       }
       if (data.status === "failed") {
@@ -281,6 +287,17 @@ function renderMeta(data) {
 }
 
 function renderImages(images, marketing) {
+  renderImagesOnce(images, marketing, activeGenerateTaskId);
+}
+
+function renderImagesOnce(images, marketing, taskId) {
+  if (resultRendered) {
+    console.info("RESULT RENDER SKIPPED:", { taskId, reason: "already_rendered" });
+    return;
+  }
+  resultRendered = true;
+  console.info("RESULT RENDER START:", { taskId, imageCount: images.length });
+
   result.className = "result-content";
 
   const fragment = document.createDocumentFragment();
@@ -292,7 +309,22 @@ function renderImages(images, marketing) {
     figure.className = "generated-image-card";
 
     const image = document.createElement("img");
-    image.src = imageUrl;
+    const finalSrc = addImageCacheBuster(imageUrl, taskId);
+    image.onload = () => {
+      console.info("IMAGE LOAD SUCCESS:", {
+        index: index + 1,
+        src: image.currentSrc || image.src,
+        naturalWidth: image.naturalWidth,
+        naturalHeight: image.naturalHeight,
+      });
+    };
+    image.onerror = () => {
+      console.error("IMAGE LOAD FAILED:", {
+        index: index + 1,
+        src: image.currentSrc || image.src,
+      });
+    };
+    image.src = finalSrc;
     image.alt = `AI 生成图片 ${index + 1}`;
     image.loading = "lazy";
     image.referrerPolicy = "no-referrer";
@@ -309,6 +341,12 @@ function renderImages(images, marketing) {
   }
 
   result.replaceChildren(fragment);
+}
+
+function addImageCacheBuster(imageUrl, taskId) {
+  const version = encodeURIComponent(taskId || Date.now().toString());
+  const separator = imageUrl.includes("?") ? "&" : "?";
+  return `${imageUrl}${separator}v=${version}`;
 }
 
 function renderMarketing(marketing) {

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from .auth import (
@@ -209,21 +210,58 @@ async def generated_image(
     current_user: User = Depends(require_current_user),
 ) -> FileResponse:
     if not _is_safe_generated_image_filename(filename):
+        logger.info(
+            "Serving generated image rejected: filename=%s user_id=%s status=404 reason=unsafe_filename",
+            filename,
+            current_user.id,
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
     user_dir = _generated_images_user_dir(current_user.id)
     image_path = (user_dir / filename).resolve()
-    if image_path.parent != user_dir.resolve() or not image_path.is_file():
+    expected_parent = user_dir.resolve()
+    exists = image_path.is_file()
+    if image_path.parent != expected_parent or not exists:
+        logger.info(
+            "Serving generated image:\nfilename=%s\npath=%s\nexists=%s\nfile_size=0\ncontent_type=\ncontent_length=0\nuser_id=%s\nstatus=404",
+            filename,
+            image_path,
+            exists,
+            current_user.id,
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
     content_type = _content_type_from_generated_filename(filename)
     if not content_type:
+        logger.info(
+            "Serving generated image:\nfilename=%s\npath=%s\nexists=%s\nfile_size=%s\ncontent_type=\ncontent_length=0\nuser_id=%s\nstatus=404",
+            filename,
+            image_path,
+            True,
+            image_path.stat().st_size,
+            current_user.id,
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
+    file_size = image_path.stat().st_size
+    logger.info(
+        "Serving generated image:\nfilename=%s\npath=%s\nexists=%s\nfile_size=%s\ncontent_type=%s\ncontent_length=%s\nuser_id=%s\nstatus=200",
+        filename,
+        image_path,
+        True,
+        file_size,
+        content_type,
+        file_size,
+        current_user.id,
+    )
     return FileResponse(
         image_path,
         media_type=content_type,
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "Content-Length": str(file_size),
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -746,6 +784,7 @@ async def _persist_generated_images(source_urls: list[str], user_id: int) -> lis
                 )
                 raise ImagePersistenceError(f"{image_name} save failed.") from exc
 
+            _verify_persisted_generated_image(image_path, image_name, content_type)
             saved_paths.append(image_path)
             saved_urls.append(f"/api/generated-images/{filename}")
             logger.info("%s saved: path=%s", image_name, image_path)
@@ -790,6 +829,31 @@ def _content_type_from_generated_filename(filename: str) -> str:
         ".webp": "image/webp",
         ".gif": "image/gif",
     }.get(Path(filename).suffix.lower(), "")
+
+
+def _verify_persisted_generated_image(path: Path, image_name: str, expected_content_type: str) -> None:
+    try:
+        with Image.open(path) as img:
+            format_name = img.format
+            img.verify()
+        logger.info(
+            "%s image verify success: path=%s format=%s expected_content_type=%s size=%s",
+            image_name,
+            path,
+            format_name,
+            expected_content_type,
+            path.stat().st_size,
+        )
+    except (OSError, UnidentifiedImageError) as exc:
+        logger.warning(
+            "%s image verify failed: path=%s expected_content_type=%s error_type=%s error=%r",
+            image_name,
+            path,
+            expected_content_type,
+            type(exc).__name__,
+            exc,
+        )
+        raise ImagePersistenceError(f"{image_name} image verify failed.") from exc
 
 
 def _cleanup_incomplete_generated_images(paths: list[Path]) -> None:
