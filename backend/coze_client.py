@@ -151,13 +151,21 @@ def _log_upload_failure(
     )
 
 
-async def run_workflow(front_file_id: str, back_file_id: str) -> dict[str, Any]:
+async def run_workflow(
+    front_file_id: str,
+    back_file_id: str,
+    extra_parameters: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    parameters = {
+        "front_image1": json.dumps({"file_id": front_file_id}, ensure_ascii=False),
+        "back_image1": json.dumps({"file_id": back_file_id}, ensure_ascii=False),
+    }
+    if extra_parameters:
+        parameters.update(extra_parameters)
+
     body = {
         "workflow_id": _get_workflow_id(),
-        "parameters": {
-            "front_image1": json.dumps({"file_id": front_file_id}, ensure_ascii=False),
-            "back_image1": json.dumps({"file_id": back_file_id}, ensure_ascii=False),
-        },
+        "parameters": parameters,
     }
 
     try:
