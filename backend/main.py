@@ -93,7 +93,7 @@ GENERATED_IMAGE_EXTENSIONS = {
 }
 DEFAULT_MIN_FREE_DISK_MB = 100
 BYTES_PER_MB = 1024 * 1024
-TOS_PARALLEL_UPLOAD_WORKERS = 1
+TOS_PARALLEL_UPLOAD_WORKERS = 4
 IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
