@@ -28,49 +28,67 @@
           </section>
         </div>
 
-        <form id="generate-form" class="upload-form">
-          <div class="upload-grid">
-            <label class="upload-panel" for="front-image">
-              <span class="field-label">服装正面图</span>
-              <span class="file-trigger">选择图片</span>
-              <input
-                id="front-image"
-                name="front_image"
-                type="file"
-                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
-              />
-              <span id="front-file-name" class="file-name">未选择文件</span>
-              <img id="front-preview" class="preview" alt="服装正面图预览" hidden />
-            </label>
+        <nav class="view-tabs" aria-label="页面视图">
+          <button id="generate-tab" class="tab-button is-active" type="button">一键生成</button>
+          <button id="history-tab" class="tab-button" type="button">历史记录</button>
+        </nav>
 
-            <label class="upload-panel" for="back-image">
-              <span class="field-label">服装背面图</span>
-              <span class="file-trigger">选择图片</span>
-              <input
-                id="back-image"
-                name="back_image"
-                type="file"
-                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
-              />
-              <span id="back-file-name" class="file-name">未选择文件</span>
-              <img id="back-preview" class="preview" alt="服装背面图预览" hidden />
-            </label>
-          </div>
+        <section id="generate-view" class="view-panel">
+          <form id="generate-form" class="upload-form">
+            <div class="upload-grid">
+              <label class="upload-panel" for="front-image">
+                <span class="field-label">服装正面图</span>
+                <span class="file-trigger">选择图片</span>
+                <input
+                  id="front-image"
+                  name="front_image"
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                />
+                <span id="front-file-name" class="file-name">未选择文件</span>
+                <img id="front-preview" class="preview" alt="服装正面图预览" hidden />
+              </label>
 
-          <button id="submit-button" class="primary-button" type="submit">开始生成</button>
-        </form>
+              <label class="upload-panel" for="back-image">
+                <span class="field-label">服装背面图</span>
+                <span class="file-trigger">选择图片</span>
+                <input
+                  id="back-image"
+                  name="back_image"
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                />
+                <span id="back-file-name" class="file-name">未选择文件</span>
+                <img id="back-preview" class="preview" alt="服装背面图预览" hidden />
+              </label>
+            </div>
 
-        <section class="status-section" aria-live="polite">
-          <h2>状态区域</h2>
-          <p id="status-text" class="status-text">请选择服装正面图和背面图。</p>
+            <button id="submit-button" class="primary-button" type="submit">开始生成</button>
+          </form>
+
+          <section class="status-section" aria-live="polite">
+            <h2>状态区域</h2>
+            <p id="status-text" class="status-text">请选择服装正面图和背面图。</p>
+          </section>
+
+          <section class="result-section">
+            <h2>结果区域</h2>
+            <div id="meta" class="meta" hidden></div>
+            <div id="result" class="result-empty">
+              生成完成后，商品图片和营销文案会显示在这里。
+            </div>
+          </section>
         </section>
 
-        <section class="result-section">
-          <h2>结果区域</h2>
-          <div id="meta" class="meta" hidden></div>
-          <div id="result" class="result-empty">
-            生成完成后，商品图片和营销文案会显示在这里。
+        <section id="history-view" class="history-section" hidden>
+          <div class="section-heading-row">
+            <h2>历史记录</h2>
+            <button id="history-refresh-button" class="secondary-button" type="button">刷新</button>
           </div>
+          <div id="history-list" class="history-list">
+            <div class="result-empty">历史记录加载中...</div>
+          </div>
+          <div id="history-detail" class="history-detail" hidden></div>
         </section>
       </section>
     </main>

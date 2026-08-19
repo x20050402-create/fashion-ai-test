@@ -30,6 +30,23 @@ class User:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class GenerationRecord:
+    id: int
+    generation_id: str
+    user_id: int
+    created_at: str
+    status: str
+    image_1_key: str
+    image_2_key: str
+    image_3_key: str
+    image_4_key: str
+    xiaohongshu_titles: str
+    xiaohongshu_content: str
+    wechat_copy: str
+    marketing_json: str
+
+
 def utc_now_text() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -72,6 +89,29 @@ def init_db() -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)"
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS generations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                generation_id TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'success',
+                image_1_key TEXT NOT NULL,
+                image_2_key TEXT NOT NULL,
+                image_3_key TEXT NOT NULL,
+                image_4_key TEXT NOT NULL,
+                xiaohongshu_titles TEXT NOT NULL DEFAULT '[]',
+                xiaohongshu_content TEXT NOT NULL DEFAULT '',
+                wechat_copy TEXT NOT NULL DEFAULT '',
+                marketing_json TEXT NOT NULL DEFAULT '{}',
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_generations_user_created ON generations(user_id, created_at DESC)"
+        )
 
 
 def row_to_user(row: sqlite3.Row | None) -> User | None:
@@ -90,6 +130,28 @@ def row_to_user(row: sqlite3.Row | None) -> User | None:
         is_admin=bool(data["is_admin"]),
         created_at=str(data["created_at"]),
         updated_at=str(data["updated_at"]),
+    )
+
+
+def row_to_generation(row: sqlite3.Row | None) -> GenerationRecord | None:
+    if row is None:
+        return None
+
+    data: dict[str, Any] = dict(row)
+    return GenerationRecord(
+        id=int(data["id"]),
+        generation_id=str(data["generation_id"]),
+        user_id=int(data["user_id"]),
+        created_at=str(data["created_at"]),
+        status=str(data["status"]),
+        image_1_key=str(data["image_1_key"]),
+        image_2_key=str(data["image_2_key"]),
+        image_3_key=str(data["image_3_key"]),
+        image_4_key=str(data["image_4_key"]),
+        xiaohongshu_titles=str(data["xiaohongshu_titles"]),
+        xiaohongshu_content=str(data["xiaohongshu_content"]),
+        wechat_copy=str(data["wechat_copy"]),
+        marketing_json=str(data["marketing_json"]),
     )
 
 
@@ -117,6 +179,38 @@ def list_users() -> list[User]:
             "SELECT * FROM users ORDER BY id ASC",
         ).fetchall()
     return [user for row in rows if (user := row_to_user(row)) is not None]
+
+
+def list_generations_for_user(user_id: int, limit: int = 30) -> list[GenerationRecord]:
+    safe_limit = min(max(int(limit), 1), 50)
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT *
+            FROM generations
+            WHERE user_id = ?
+              AND status = 'success'
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (user_id, safe_limit),
+        ).fetchall()
+    return [generation for row in rows if (generation := row_to_generation(row)) is not None]
+
+
+def get_generation_for_user(generation_id: str, user_id: int) -> GenerationRecord | None:
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT *
+            FROM generations
+            WHERE generation_id = ?
+              AND user_id = ?
+              AND status = 'success'
+            """,
+            (generation_id, user_id),
+        ).fetchone()
+    return row_to_generation(row)
 
 
 def delete_user(user_id: int) -> bool:
@@ -284,3 +378,143 @@ def create_user(
     if user is None:
         raise RuntimeError("Created user could not be loaded.")
     return user
+
+
+def create_generation_record(
+    *,
+    generation_id: str,
+    user_id: int,
+    image_1_key: str,
+    image_2_key: str,
+    image_3_key: str,
+    image_4_key: str,
+    xiaohongshu_titles: str,
+    xiaohongshu_content: str,
+    wechat_copy: str,
+    marketing_json: str,
+    status: str = "success",
+) -> GenerationRecord:
+    now = utc_now_text()
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO generations (
+                generation_id,
+                user_id,
+                created_at,
+                status,
+                image_1_key,
+                image_2_key,
+                image_3_key,
+                image_4_key,
+                xiaohongshu_titles,
+                xiaohongshu_content,
+                wechat_copy,
+                marketing_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                generation_id,
+                user_id,
+                now,
+                status,
+                image_1_key,
+                image_2_key,
+                image_3_key,
+                image_4_key,
+                xiaohongshu_titles,
+                xiaohongshu_content,
+                wechat_copy,
+                marketing_json,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM generations WHERE id = ?",
+            (int(cursor.lastrowid),),
+        ).fetchone()
+
+    generation = row_to_generation(row)
+    if generation is None:
+        raise RuntimeError("Created generation record could not be loaded.")
+    return generation
+
+
+def create_generation_record_and_decrement_credit(
+    *,
+    generation_id: str,
+    user_id: int,
+    image_1_key: str,
+    image_2_key: str,
+    image_3_key: str,
+    image_4_key: str,
+    xiaohongshu_titles: str,
+    xiaohongshu_content: str,
+    wechat_copy: str,
+    marketing_json: str,
+    status: str = "success",
+) -> tuple[GenerationRecord, User]:
+    now = utc_now_text()
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO generations (
+                generation_id,
+                user_id,
+                created_at,
+                status,
+                image_1_key,
+                image_2_key,
+                image_3_key,
+                image_4_key,
+                xiaohongshu_titles,
+                xiaohongshu_content,
+                wechat_copy,
+                marketing_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                generation_id,
+                user_id,
+                now,
+                status,
+                image_1_key,
+                image_2_key,
+                image_3_key,
+                image_4_key,
+                xiaohongshu_titles,
+                xiaohongshu_content,
+                wechat_copy,
+                marketing_json,
+            ),
+        )
+        generation_row = connection.execute(
+            "SELECT * FROM generations WHERE id = ?",
+            (int(cursor.lastrowid),),
+        ).fetchone()
+        credit_cursor = connection.execute(
+            """
+            UPDATE users
+            SET remaining_credits = remaining_credits - 1,
+                updated_at = ?
+            WHERE id = ?
+              AND remaining_credits > 0
+            """,
+            (now, user_id),
+        )
+        if credit_cursor.rowcount != 1:
+            raise RuntimeError("Credit deduction failed.")
+
+        user_row = connection.execute(
+            "SELECT * FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+
+    generation = row_to_generation(generation_row)
+    user = row_to_user(user_row)
+    if generation is None:
+        raise RuntimeError("Created generation record could not be loaded.")
+    if user is None:
+        raise RuntimeError("Updated user could not be loaded.")
+    return generation, user

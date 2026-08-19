@@ -16,17 +16,28 @@ const currentCredits = document.querySelector("#current-credits");
 const currentExpireAt = document.querySelector("#current-expire-at");
 const currentStatus = document.querySelector("#current-status");
 const logoutButton = document.querySelector("#logout-button");
+const generateTab = document.querySelector("#generate-tab");
+const historyTab = document.querySelector("#history-tab");
+const generateView = document.querySelector("#generate-view");
+const historyView = document.querySelector("#history-view");
+const historyRefreshButton = document.querySelector("#history-refresh-button");
+const historyList = document.querySelector("#history-list");
+const historyDetail = document.querySelector("#history-detail");
 
 const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const generateTaskPollMs = 2500;
 let activeGenerateTaskId = "";
 let resultRendered = false;
+let historyLoaded = false;
 
 loadCurrentUser();
 frontInput.addEventListener("change", () => updatePreview(frontInput, frontPreview, frontFileName));
 backInput.addEventListener("change", () => updatePreview(backInput, backPreview, backFileName));
 form.addEventListener("submit", handleSubmit);
 logoutButton.addEventListener("click", handleLogout);
+generateTab.addEventListener("click", () => showView("generate"));
+historyTab.addEventListener("click", () => showView("history"));
+historyRefreshButton.addEventListener("click", loadGenerationHistory);
 
 async function loadCurrentUser() {
   try {
@@ -51,6 +62,18 @@ function renderCurrentUser(user) {
       : String(user.remaining_credits);
   currentExpireAt.textContent = formatBeijingDateTime(user.expire_at);
   currentStatus.textContent = formatAccountStatus(user.status);
+}
+
+function showView(viewName) {
+  const isHistory = viewName === "history";
+  generateView.hidden = isHistory;
+  historyView.hidden = !isHistory;
+  generateTab.classList.toggle("is-active", !isHistory);
+  historyTab.classList.toggle("is-active", isHistory);
+
+  if (isHistory && !historyLoaded) {
+    loadGenerationHistory();
+  }
 }
 
 function formatBeijingDateTime(value) {
@@ -169,6 +192,10 @@ async function handleSubmit(event) {
     if (Array.isArray(data.images) && data.images.length > 0) {
       setStatus("生成完成。", "success");
       renderImagesOnce(data.images, data.marketing || {}, data.task_id || task.task_id);
+      historyLoaded = false;
+      if (!historyView.hidden) {
+        loadGenerationHistory();
+      }
     } else {
       setStatus("生成完成，但没有返回图片。", "error");
       result.className = "result-empty";
@@ -347,6 +374,219 @@ function addImageCacheBuster(imageUrl, taskId) {
   const version = encodeURIComponent(taskId || Date.now().toString());
   const separator = imageUrl.includes("?") ? "&" : "?";
   return `${imageUrl}${separator}v=${version}`;
+}
+
+async function loadGenerationHistory() {
+  historyRefreshButton.disabled = true;
+  historyList.innerHTML = "";
+  historyList.appendChild(createEmptyState("历史记录加载中..."));
+  historyDetail.hidden = true;
+  historyDetail.replaceChildren();
+
+  try {
+    const response = await fetch("/api/generations");
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
+    if (!response.ok || !data.success) {
+      throw new Error(data.detail || "历史记录加载失败，请稍后重试。");
+    }
+    historyLoaded = true;
+    renderGenerationHistory(data.generations || []);
+  } catch (error) {
+    historyList.innerHTML = "";
+    historyList.appendChild(createEmptyState(error.message || "历史记录加载失败，请稍后重试。"));
+  } finally {
+    historyRefreshButton.disabled = false;
+  }
+}
+
+function renderGenerationHistory(generations) {
+  historyList.innerHTML = "";
+  if (!Array.isArray(generations) || generations.length === 0) {
+    historyList.appendChild(createEmptyState("暂无历史生成记录\n完成第一次生成后会显示在这里。"));
+    return;
+  }
+
+  generations.forEach((generation) => {
+    const card = document.createElement("article");
+    card.className = "history-card";
+
+    const header = document.createElement("div");
+    header.className = "history-card-header";
+
+    const time = document.createElement("h3");
+    time.textContent = formatBeijingDateTime(generation.created_at);
+    header.appendChild(time);
+
+    const detailButton = document.createElement("button");
+    detailButton.className = "secondary-button";
+    detailButton.type = "button";
+    detailButton.textContent = "查看详情";
+    detailButton.addEventListener("click", () => loadGenerationDetail(generation.generation_id));
+    header.appendChild(detailButton);
+
+    card.appendChild(header);
+    card.appendChild(createHistoryImageGrid(generation.images || [], generation.generation_id, true));
+    historyList.appendChild(card);
+  });
+}
+
+async function loadGenerationDetail(generationId) {
+  historyDetail.hidden = false;
+  historyDetail.replaceChildren(createEmptyState("历史详情加载中..."));
+
+  try {
+    const response = await fetch(`/api/generations/${encodeURIComponent(generationId)}`);
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
+    if (response.status === 404) {
+      throw new Error("历史记录不存在。");
+    }
+    if (!response.ok || !data.success || !data.generation) {
+      throw new Error(data.detail || "历史详情加载失败，请稍后重试。");
+    }
+    renderGenerationDetail(data.generation);
+  } catch (error) {
+    historyDetail.replaceChildren(createEmptyState(error.message || "历史详情加载失败，请稍后重试。"));
+  }
+}
+
+function renderGenerationDetail(generation) {
+  const fragment = document.createDocumentFragment();
+
+  const title = document.createElement("h3");
+  title.textContent = formatBeijingDateTime(generation.created_at);
+  fragment.appendChild(title);
+
+  fragment.appendChild(createHistoryImageGrid(generation.images || [], generation.generation_id, false));
+
+  const marketing = createHistoryMarketing(generation);
+  if (marketing) {
+    fragment.appendChild(marketing);
+  }
+
+  historyDetail.replaceChildren(fragment);
+}
+
+function createHistoryImageGrid(images, generationId, isThumbnail) {
+  const grid = document.createElement("div");
+  grid.className = isThumbnail ? "history-thumb-grid" : "image-grid";
+
+  images.slice(0, 4).forEach((imageUrl, index) => {
+    const figure = document.createElement("figure");
+    figure.className = "generated-image-card";
+
+    const image = document.createElement("img");
+    image.src = addImageCacheBuster(imageUrl, generationId);
+    image.alt = `历史生成图片 ${index + 1}`;
+    image.loading = "lazy";
+    image.referrerPolicy = "no-referrer";
+
+    if (isThumbnail) {
+      figure.appendChild(image);
+    } else {
+      const link = document.createElement("a");
+      link.href = imageUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.appendChild(image);
+      figure.appendChild(link);
+    }
+    grid.appendChild(figure);
+  });
+
+  return grid;
+}
+
+function createHistoryMarketing(generation) {
+  const block = document.createElement("section");
+  block.className = "marketing-block";
+
+  const title = document.createElement("h3");
+  title.textContent = "营销文案";
+  block.appendChild(title);
+
+  const list = document.createElement("dl");
+  appendCopyField(list, "小红书标题", normalizeTitleList(generation.xiaohongshu_titles).join("\n"));
+  appendCopyField(list, "小红书正文", generation.xiaohongshu_content || "");
+  appendCopyField(list, "朋友圈文案", generation.wechat_copy || "");
+
+  appendMarketingFields(list, generation.marketing || {});
+  if (list.children.length === 0) {
+    return null;
+  }
+
+  block.appendChild(list);
+  return block;
+}
+
+function appendCopyField(list, label, value) {
+  if (!value) {
+    return;
+  }
+
+  const term = document.createElement("dt");
+  term.textContent = label;
+
+  const detail = document.createElement("dd");
+  detail.textContent = value;
+
+  const copyButton = document.createElement("button");
+  copyButton.className = "copy-button";
+  copyButton.type = "button";
+  copyButton.textContent = "复制";
+  copyButton.addEventListener("click", () => copyText(value, copyButton));
+
+  list.append(term, detail, copyButton);
+}
+
+function appendMarketingFields(list, marketing) {
+  const shownLabels = new Set(["小红书标题", "小红书正文", "朋友圈文案"]);
+  Object.entries(marketing || {}).forEach(([key, value]) => {
+    if (value === null || value === "" || shownLabels.has(key)) {
+      return;
+    }
+    const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    appendCopyField(list, key, text);
+  });
+}
+
+function normalizeTitleList(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item)).filter(Boolean);
+  }
+  if (typeof value === "string" && value) {
+    return [value];
+  }
+  return [];
+}
+
+async function copyText(value, button) {
+  try {
+    await navigator.clipboard.writeText(value);
+    button.textContent = "已复制";
+    window.setTimeout(() => {
+      button.textContent = "复制";
+    }, 1200);
+  } catch {
+    button.textContent = "复制失败";
+    window.setTimeout(() => {
+      button.textContent = "复制";
+    }, 1200);
+  }
+}
+
+function createEmptyState(message) {
+  const empty = document.createElement("div");
+  empty.className = "result-empty";
+  empty.textContent = message;
+  return empty;
 }
 
 function renderMarketing(marketing) {

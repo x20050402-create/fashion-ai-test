@@ -2,6 +2,7 @@ import asyncio
 import time
 import html
 import io
+import json
 import logging
 import os
 import re
@@ -50,14 +51,17 @@ from .image_storage import (
     parse_tos_image_filename,
 )
 from .database import (
+    GenerationRecord,
     User,
     adjust_user_credits,
+    create_generation_record_and_decrement_credit,
     create_user,
     delete_user,
-    decrement_remaining_credit,
+    get_generation_for_user,
     get_user_by_id,
     get_user_by_username,
     init_db,
+    list_generations_for_user,
     list_users,
     set_user_expire_at,
     set_user_password_hash,
@@ -658,6 +662,61 @@ async def get_generate_task(
     return response
 
 
+@app.get("/api/generations")
+async def list_generation_history(
+    current_user: User = Depends(require_current_user),
+) -> dict:
+    try:
+        generations = list_generations_for_user(current_user.id, limit=30)
+    except Exception as exc:
+        logger.exception(
+            "generation history query failed: user_id=%s error_type=%s error=%r",
+            current_user.id,
+            type(exc).__name__,
+            exc,
+        )
+        raise HTTPException(status_code=500, detail="历史记录加载失败，请稍后重试。") from exc
+
+    return {
+        "success": True,
+        "generations": [
+            _generation_record_to_api(record, include_detail=False)
+            for record in generations
+        ],
+    }
+
+
+@app.get("/api/generations/{generation_id}")
+async def get_generation_history_detail(
+    generation_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict:
+    try:
+        generation = get_generation_for_user(generation_id, current_user.id)
+    except Exception as exc:
+        logger.exception(
+            "generation detail query failed: generation_id=%s user_id=%s error_type=%s error=%r",
+            generation_id,
+            current_user.id,
+            type(exc).__name__,
+            exc,
+        )
+        raise HTTPException(status_code=500, detail="历史详情加载失败，请稍后重试。") from exc
+
+    if generation is None:
+        logger.info(
+            "generation detail not found: generation_id=%s user_id=%s",
+            generation_id,
+            current_user.id,
+        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="历史记录不存在。")
+
+    return {
+        "success": True,
+        "generation": _generation_record_to_api(generation, include_detail=True),
+    }
+
+
 @app.post("/api/generate")
 async def generate(
     front_image: UploadFile | None = File(None),
@@ -686,16 +745,15 @@ async def generate(
         for index, image_url in enumerate(saved_image_urls, start=1):
             result[f"data{index}"] = image_url
 
-        updated_user = decrement_remaining_credit(current_user.id)
-        if updated_user is None:
-            logger.warning("Credit deduction failed for user_id=%s", current_user.id)
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="生成已完成，但额度扣减失败，请联系工作人员核对。",
-            )
+        generation_record, updated_user = _create_successful_generation_history_and_decrement_credit(
+            user_id=current_user.id,
+            image_urls=saved_image_urls,
+            marketing=result.get("marketing"),
+        )
 
         result["user"] = public_user(updated_user)
         result["remaining_credits"] = updated_user.remaining_credits
+        result["generation_id"] = generation_record.generation_id
         return result
     except CozeUploadError as exc:
         logger.warning("Image upload failed: %s", exc)
@@ -871,16 +929,15 @@ async def _run_generate_task(
         for index, image_url in enumerate(saved_image_urls, start=1):
             result[f"data{index}"] = image_url
 
-        updated_user = decrement_remaining_credit(user_id)
-        if updated_user is None:
-            logger.warning("Generation task credit deduction failed: task_id=%s user_id=%s", task_id, user_id)
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="生成已完成，但额度扣减失败，请联系工作人员核对。",
-            )
+        generation_record, updated_user = _create_successful_generation_history_and_decrement_credit(
+            user_id=user_id,
+            image_urls=saved_image_urls,
+            marketing=result.get("marketing"),
+        )
 
         result["user"] = public_user(updated_user)
         result["remaining_credits"] = updated_user.remaining_credits
+        result["generation_id"] = generation_record.generation_id
         marketing = result.get("marketing")
         if isinstance(marketing, dict):
             result.update(marketing)
@@ -929,6 +986,213 @@ def _generation_task_error_message(exc: Exception) -> str:
     if isinstance(exc, CozeConfigError):
         return "服务端配置不完整，请检查环境变量。"
     return "生成失败，请稍后重试。"
+
+
+def _create_successful_generation_history_and_decrement_credit(
+    *,
+    user_id: int,
+    image_urls: list[str],
+    marketing: object,
+) -> tuple[GenerationRecord, User]:
+    generation_id, image_keys = _generation_image_keys_from_urls(user_id, image_urls)
+    marketing_data = marketing if isinstance(marketing, dict) else {}
+    try:
+        return create_generation_record_and_decrement_credit(
+            generation_id=generation_id,
+            user_id=user_id,
+            image_1_key=image_keys[0],
+            image_2_key=image_keys[1],
+            image_3_key=image_keys[2],
+            image_4_key=image_keys[3],
+            xiaohongshu_titles=_json_text(_marketing_value(marketing_data, "xiaohongshu_titles", "小红书标题")),
+            xiaohongshu_content=_string_text(_marketing_value(marketing_data, "xiaohongshu_content", "小红书正文")),
+            wechat_copy=_string_text(_marketing_value(marketing_data, "wechat_copy", "朋友圈文案")),
+            marketing_json=_json_text(marketing_data),
+        )
+    except Exception as exc:
+        logger.warning(
+            "generation record create failed: generation_id=%s user_id=%s error_type=%s error=%r",
+            generation_id,
+            user_id,
+            type(exc).__name__,
+            exc,
+        )
+        _cleanup_generation_images_after_history_failure(
+            user_id=user_id,
+            generation_id=generation_id,
+            image_keys=image_keys,
+        )
+        raise ImagePersistenceError("Generation history record create failed.") from exc
+
+
+def _generation_image_keys_from_urls(user_id: int, image_urls: list[str]) -> tuple[str, list[str]]:
+    if len(image_urls) < 4:
+        raise ImagePersistenceError("Expected 4 generated image URLs before history persistence.")
+
+    generation_id = ""
+    image_keys_by_index: dict[int, str] = {}
+    for image_url in image_urls[:4]:
+        filename = _generated_image_filename_from_url(image_url)
+        parsed = parse_tos_image_filename(filename)
+        if parsed is None:
+            raise ImagePersistenceError("Generated image URL could not be mapped to a history object key.")
+
+        current_generation_id, image_index, extension = parsed
+        if generation_id and current_generation_id != generation_id:
+            raise ImagePersistenceError("Generated image URLs belong to different generations.")
+        generation_id = current_generation_id
+        image_keys_by_index[image_index] = build_tos_object_key(
+            user_id,
+            current_generation_id,
+            image_index,
+            extension,
+        )
+
+    if set(image_keys_by_index) != {1, 2, 3, 4}:
+        raise ImagePersistenceError("Generated image URLs do not include image_1 through image_4.")
+
+    return generation_id, [image_keys_by_index[index] for index in range(1, 5)]
+
+
+def _generated_image_filename_from_url(image_url: str) -> str:
+    parsed_url = urlparse(image_url)
+    path = parsed_url.path or image_url
+    filename = unquote(path.rsplit("/", 1)[-1])
+    if not _is_safe_generated_image_filename(filename):
+        raise ImagePersistenceError("Generated image URL filename is not safe for history persistence.")
+    return filename
+
+
+def _cleanup_generation_images_after_history_failure(
+    *,
+    user_id: int,
+    generation_id: str,
+    image_keys: list[str],
+) -> None:
+    if not is_tos_storage_enabled():
+        return
+
+    try:
+        storage_client = TosStorageClient()
+    except TosStorageConfigError as exc:
+        logger.warning(
+            "generation record create cleanup skipped: generation_id=%s user_id=%s error_type=%s error=%r",
+            generation_id,
+            user_id,
+            type(exc).__name__,
+            exc,
+        )
+        return
+
+    _cleanup_partial_tos_uploads(
+        storage_client,
+        [(index, image_key) for index, image_key in enumerate(image_keys, start=1)],
+        task_id="history-record-create",
+        user_id=user_id,
+        generation_id=generation_id,
+    )
+
+
+def _generation_record_to_api(record: GenerationRecord, *, include_detail: bool) -> dict:
+    images = [
+        _generated_image_url_from_key(record.image_1_key),
+        _generated_image_url_from_key(record.image_2_key),
+        _generated_image_url_from_key(record.image_3_key),
+        _generated_image_url_from_key(record.image_4_key),
+    ]
+    generation = {
+        "generation_id": record.generation_id,
+        "created_at": record.created_at,
+        "images": images,
+    }
+    if not include_detail:
+        return generation
+
+    marketing = _json_value(record.marketing_json, {})
+    generation.update(
+        {
+            "status": record.status,
+            "marketing": marketing if isinstance(marketing, dict) else {},
+            "xiaohongshu_titles": _json_value(record.xiaohongshu_titles, []),
+            "xiaohongshu_content": record.xiaohongshu_content,
+            "wechat_copy": record.wechat_copy,
+        }
+    )
+    return generation
+
+
+def _generated_image_url_from_key(image_key: str) -> str:
+    if image_key.startswith("/api/generated-images/"):
+        return image_key
+
+    parts = image_key.split("/")
+    if len(parts) != 4 or parts[0] != "generated_images":
+        return ""
+
+    generation_id = parts[2]
+    image_name = parts[3]
+    stem, dot, extension = image_name.rpartition(".")
+    if not dot or not stem.startswith("image_"):
+        return ""
+
+    image_index = stem.removeprefix("image_")
+    filename = f"{generation_id}_{image_index}.{extension}"
+    if not _is_safe_generated_image_filename(filename):
+        return ""
+    return f"/api/generated-images/{filename}"
+
+
+def _marketing_value(marketing: dict, *keys: str) -> object:
+    aliases: dict[str, tuple[str, ...]] = {
+        "xiaohongshu_titles": (
+            "xiaohongshu_titles",
+            "xiaohongshu_title",
+            "xhs_titles",
+            "xhs_title",
+            "小红书标题",
+            "小红书标题列表",
+        ),
+        "xiaohongshu_content": (
+            "xiaohongshu_content",
+            "xhs_content",
+            "小红书正文",
+            "小红书文案",
+        ),
+        "wechat_copy": (
+            "wechat_copy",
+            "moments_copy",
+            "朋友圈文案",
+            "微信朋友圈文案",
+        ),
+    }
+    for key in keys:
+        for candidate in aliases.get(key, (key,)):
+            value = marketing.get(candidate)
+            if value not in (None, ""):
+                return value
+    return [] if "xiaohongshu_titles" in keys else ""
+
+
+def _json_text(value: object) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return json.dumps(str(value), ensure_ascii=False)
+
+
+def _json_value(value: str, fallback: object) -> object:
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _string_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return _json_text(value)
 
 
 async def _persist_generated_images(source_urls: list[str], user_id: int, task_id: str) -> list[str]:
