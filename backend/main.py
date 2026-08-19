@@ -1,10 +1,13 @@
 import asyncio
+import time
 import html
 import io
 import logging
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from sqlite3 import IntegrityError
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +89,7 @@ GENERATED_IMAGE_EXTENSIONS = {
 }
 DEFAULT_MIN_FREE_DISK_MB = 100
 BYTES_PER_MB = 1024 * 1024
+TOS_PARALLEL_UPLOAD_WORKERS = 4
 IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
@@ -135,6 +139,34 @@ class ImageProxyError(RuntimeError):
 
 class ImagePersistenceError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class TosUploadItem:
+    image_index: int
+    image_name: str
+    image_bytes: bytes
+    content_type: str
+    object_key: str
+    filename: str
+
+
+@dataclass(frozen=True)
+class TosUploadResult:
+    image_index: int
+    object_key: str
+    filename: str
+    success: bool
+    elapsed_seconds: float
+    error_type: str = ""
+    error_message: str = ""
+
+
+@dataclass(frozen=True)
+class TosUploadBatchResult:
+    results: list[TosUploadResult]
+    elapsed_seconds: float
+    max_single_upload_seconds: float
 
 
 class LowDiskSpaceError(RuntimeError):
@@ -916,6 +948,7 @@ async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int,
 
     try:
         storage_client = TosStorageClient()
+        upload_items: list[TosUploadItem] = []
         for index, source_url in enumerate(source_urls[:4], start=1):
             image_name = f"data{index}"
             try:
@@ -958,41 +991,72 @@ async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int,
             )
 
             object_key = build_tos_object_key(user_id, generation_id, index, extension)
-            logger.info(
-                "TOS upload started: task_id=%s user_id=%s generation_id=%s object_key=%s image_index=%s",
-                task_id,
-                user_id,
-                generation_id,
-                object_key,
-                index,
-            )
-            try:
-                storage_client.put_image(object_key, image_bytes, content_type)
-            except TosStorageError as exc:
-                logger.warning(
-                    "TOS upload failed: task_id=%s user_id=%s generation_id=%s "
-                    "object_key=%s image_index=%s error_type=%s error=%r",
-                    task_id,
-                    user_id,
-                    generation_id,
-                    object_key,
-                    index,
-                    type(exc).__name__,
-                    exc,
-                )
-                raise ImagePersistenceError(f"{image_name} TOS upload failed.") from exc
-
-            uploaded_objects.append((index, object_key))
             filename = f"{generation_id}_{index}{extension}"
-            saved_urls.append(f"/api/generated-images/{filename}")
-            logger.info(
-                "TOS upload success: task_id=%s user_id=%s generation_id=%s object_key=%s image_index=%s",
+            upload_items.append(
+                TosUploadItem(
+                    image_index=index,
+                    image_name=image_name,
+                    image_bytes=image_bytes,
+                    content_type=content_type,
+                    object_key=object_key,
+                    filename=filename,
+                )
+            )
+
+        upload_batch = _upload_tos_images_in_parallel(
+            upload_items,
+            task_id=task_id,
+            user_id=user_id,
+            generation_id=generation_id,
+        )
+        upload_results = upload_batch.results
+        uploaded_objects = [
+            (result.image_index, result.object_key)
+            for result in upload_results
+            if result.success
+        ]
+        failed_results = [result for result in upload_results if not result.success]
+        if failed_results:
+            failure_summary = [
+                {
+                    "image_index": result.image_index,
+                    "object_key": result.object_key,
+                    "elapsed_seconds": round(result.elapsed_seconds, 3),
+                    "error_type": result.error_type,
+                    "error_message": result.error_message,
+                }
+                for result in failed_results
+            ]
+            logger.warning(
+                "TOS parallel upload batch failed: task_id=%s user_id=%s generation_id=%s "
+                "image_count=%s failed_count=%s success_count=%s batch_elapsed_seconds=%.3f "
+                "max_single_upload_seconds=%.3f failures=%s",
                 task_id,
                 user_id,
                 generation_id,
-                object_key,
-                index,
+                len(upload_items),
+                len(failed_results),
+                len(uploaded_objects),
+                upload_batch.elapsed_seconds,
+                upload_batch.max_single_upload_seconds,
+                failure_summary,
             )
+            raise ImagePersistenceError("Generated image TOS upload batch failed.")
+
+        saved_urls = [
+            f"/api/generated-images/{result.filename}"
+            for result in sorted(upload_results, key=lambda item: item.image_index)
+        ]
+        logger.info(
+            "TOS parallel upload batch success: task_id=%s user_id=%s generation_id=%s "
+            "image_count=%s batch_elapsed_seconds=%.3f max_single_upload_seconds=%.3f",
+            task_id,
+            user_id,
+            generation_id,
+            len(upload_items),
+            upload_batch.elapsed_seconds,
+            upload_batch.max_single_upload_seconds,
+        )
     except Exception as exc:
         _cleanup_partial_tos_uploads(
             storage_client,
@@ -1025,6 +1089,135 @@ async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int,
         raise ImagePersistenceError("Not all generated images were uploaded to TOS.")
 
     return saved_urls
+
+
+def _upload_tos_images_in_parallel(
+    upload_items: list[TosUploadItem],
+    *,
+    task_id: str,
+    user_id: int,
+    generation_id: str,
+) -> TosUploadBatchResult:
+    logger.info(
+        "TOS parallel upload batch started: task_id=%s user_id=%s generation_id=%s image_count=%s",
+        task_id,
+        user_id,
+        generation_id,
+        len(upload_items),
+    )
+
+    batch_started_at = time.perf_counter()
+    upload_results: list[TosUploadResult] = []
+    with ThreadPoolExecutor(max_workers=TOS_PARALLEL_UPLOAD_WORKERS) as executor:
+        future_to_item = {
+            executor.submit(
+                _upload_single_tos_image,
+                item,
+                task_id=task_id,
+                user_id=user_id,
+                generation_id=generation_id,
+            ): item
+            for item in upload_items
+        }
+        for future in as_completed(future_to_item):
+            item = future_to_item[future]
+            try:
+                upload_results.append(future.result())
+            except Exception as exc:
+                elapsed_seconds = time.perf_counter() - batch_started_at
+                logger.warning(
+                    "TOS upload failed: task_id=%s user_id=%s generation_id=%s "
+                    "object_key=%s image_index=%s elapsed_seconds=%.3f error_type=%s error_message=%s",
+                    task_id,
+                    user_id,
+                    generation_id,
+                    item.object_key,
+                    item.image_index,
+                    elapsed_seconds,
+                    type(exc).__name__,
+                    str(exc),
+                )
+                upload_results.append(
+                    TosUploadResult(
+                        image_index=item.image_index,
+                        object_key=item.object_key,
+                        filename=item.filename,
+                        success=False,
+                        elapsed_seconds=elapsed_seconds,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                    )
+                )
+
+    batch_elapsed_seconds = time.perf_counter() - batch_started_at
+    max_single_upload_seconds = max((result.elapsed_seconds for result in upload_results), default=0.0)
+    return TosUploadBatchResult(
+        results=upload_results,
+        elapsed_seconds=batch_elapsed_seconds,
+        max_single_upload_seconds=max_single_upload_seconds,
+    )
+
+
+def _upload_single_tos_image(
+    upload_item: TosUploadItem,
+    *,
+    task_id: str,
+    user_id: int,
+    generation_id: str,
+) -> TosUploadResult:
+    logger.info(
+        "TOS upload started: task_id=%s user_id=%s generation_id=%s object_key=%s image_index=%s",
+        task_id,
+        user_id,
+        generation_id,
+        upload_item.object_key,
+        upload_item.image_index,
+    )
+    started_at = time.perf_counter()
+    try:
+        TosStorageClient().put_image(upload_item.object_key, upload_item.image_bytes, upload_item.content_type)
+    except Exception as exc:
+        elapsed_seconds = time.perf_counter() - started_at
+        logger.warning(
+            "TOS upload failed: task_id=%s user_id=%s generation_id=%s "
+            "object_key=%s image_index=%s elapsed_seconds=%.3f error_type=%s error_message=%s",
+            task_id,
+            user_id,
+            generation_id,
+            upload_item.object_key,
+            upload_item.image_index,
+            elapsed_seconds,
+            type(exc).__name__,
+            str(exc),
+        )
+        return TosUploadResult(
+            image_index=upload_item.image_index,
+            object_key=upload_item.object_key,
+            filename=upload_item.filename,
+            success=False,
+            elapsed_seconds=elapsed_seconds,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+
+    elapsed_seconds = time.perf_counter() - started_at
+    logger.info(
+        "TOS upload success: task_id=%s user_id=%s generation_id=%s "
+        "object_key=%s image_index=%s elapsed_seconds=%.3f",
+        task_id,
+        user_id,
+        generation_id,
+        upload_item.object_key,
+        upload_item.image_index,
+        elapsed_seconds,
+    )
+    return TosUploadResult(
+        image_index=upload_item.image_index,
+        object_key=upload_item.object_key,
+        filename=upload_item.filename,
+        success=True,
+        elapsed_seconds=elapsed_seconds,
+    )
 
 
 async def _persist_generated_images_to_legacy_volume(source_urls: list[str], user_id: int) -> list[str]:
