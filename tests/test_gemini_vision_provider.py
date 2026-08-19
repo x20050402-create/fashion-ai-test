@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import unittest
 from unittest.mock import patch
@@ -134,6 +135,31 @@ class GeminiVisionProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("metadata", parts[1])
         self.assertIn("Do not invent or infer back-side structure", parts[0]["text"])
         self.assertEqual(captured["headers"].get("accept-encoding"), "identity")
+        self.assertEqual(captured["headers"].get("x-goog-api-key"), "test-api-key")
+        self.assertNotIn("key=", captured["url"])
+        self.assertNotIn("test-api-key", captured["url"])
+
+    async def test_api_key_is_not_logged_or_added_to_url(self) -> None:
+        captured: dict[str, object] = {}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["headers"] = dict(request.headers)
+            return httpx.Response(200, json=_gemini_response(_valid_analysis_payload()))
+
+        provider = _provider_with_transport(httpx.MockTransport(handler))
+        log_stream = io.StringIO()
+        handler_for_test = logging.StreamHandler(log_stream)
+        logger = logging.getLogger("backend.ai.providers.gemini_vision")
+        logger.addHandler(handler_for_test)
+        try:
+            await provider.analyze_product(_image_input("front.jpg", "image/jpeg", "JPEG"))
+        finally:
+            logger.removeHandler(handler_for_test)
+
+        self.assertNotIn("test-api-key", log_stream.getvalue())
+        self.assertEqual(captured["headers"].get("x-goog-api-key"), "test-api-key")
+        self.assertNotIn("test-api-key", captured["url"])
 
     def test_http_client_kwargs_ignore_system_proxy_without_gemini_proxy(self) -> None:
         with patch.dict(

@@ -27,6 +27,7 @@ GEMINI_GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/
 SUPPORTED_IMAGE_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 FASHION_ANALYSIS_SCHEMA_VERSION = "fashion_analysis.v1"
 GEMINI_REQUEST_HEADERS = {"Accept-Encoding": "identity"}
+GEMINI_API_KEY_HEADER = "x-goog-api-key"
 
 logger = logging.getLogger(__name__)
 
@@ -106,16 +107,14 @@ class GeminiVisionProvider:
             if self.http_client is not None:
                 response = await self.http_client.post(
                     url,
-                    params={"key": api_key},
-                    headers=_request_headers(),
+                    headers=_request_headers(api_key),
                     json=body,
                 )
             else:
                 async with httpx.AsyncClient(**self._http_client_kwargs()) as client:
                     response = await client.post(
                         url,
-                        params={"key": api_key},
-                        headers=_request_headers(),
+                        headers=_request_headers(api_key),
                         json=body,
                     )
         except httpx.TimeoutException as exc:
@@ -275,8 +274,11 @@ class GeminiVisionProvider:
         )
 
 
-def _request_headers() -> dict[str, str]:
-    return dict(GEMINI_REQUEST_HEADERS)
+def _request_headers(api_key: str) -> dict[str, str]:
+    return {
+        **GEMINI_REQUEST_HEADERS,
+        GEMINI_API_KEY_HEADER: api_key,
+    }
 
 
 def _validate_image_input(image: GenerationImageInput, *, image_name: str) -> None:
