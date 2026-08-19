@@ -1,8 +1,10 @@
 import asyncio
 import html
+import io
 import logging
 import os
 import re
+import shutil
 from sqlite3 import IntegrityError
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +36,15 @@ from .coze_client import (
     CozeConfigError,
     CozeUploadError,
     CozeWorkflowError,
+)
+from .image_storage import (
+    TOS_PRESIGNED_URL_EXPIRES_SECONDS,
+    TosStorageClient,
+    TosStorageConfigError,
+    TosStorageError,
+    build_tos_object_key,
+    is_tos_storage_enabled,
+    parse_tos_image_filename,
 )
 from .database import (
     User,
@@ -73,6 +84,8 @@ GENERATED_IMAGE_EXTENSIONS = {
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
+DEFAULT_MIN_FREE_DISK_MB = 100
+BYTES_PER_MB = 1024 * 1024
 IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
@@ -121,6 +134,10 @@ class ImageProxyError(RuntimeError):
 
 
 class ImagePersistenceError(RuntimeError):
+    pass
+
+
+class LowDiskSpaceError(RuntimeError):
     pass
 
 
@@ -208,7 +225,7 @@ async def image_proxy(
 async def generated_image(
     filename: str,
     current_user: User = Depends(require_current_user),
-) -> FileResponse:
+) -> Response:
     if not _is_safe_generated_image_filename(filename):
         logger.info(
             "Serving generated image rejected: filename=%s user_id=%s status=404 reason=unsafe_filename",
@@ -217,7 +234,66 @@ async def generated_image(
         )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
-    user_dir = _generated_images_user_dir(current_user.id)
+    if is_tos_storage_enabled():
+        tos_redirect = _redirect_to_tos_generated_image(filename, current_user.id)
+        if tos_redirect is not None:
+            return tos_redirect
+
+    return _serve_legacy_generated_image(filename, current_user.id)
+
+
+def _redirect_to_tos_generated_image(filename: str, user_id: int) -> RedirectResponse | None:
+    parsed = parse_tos_image_filename(filename)
+    if parsed is None:
+        return None
+
+    generation_id, image_index, extension = parsed
+    object_key = build_tos_object_key(user_id, generation_id, image_index, extension)
+    try:
+        storage_client = TosStorageClient()
+        if not storage_client.object_exists(object_key):
+            logger.info(
+                "Generated image TOS object not found, falling back to legacy volume: "
+                "filename=%s user_id=%s object_key=%s",
+                filename,
+                user_id,
+                object_key,
+            )
+            return None
+        signed_url = storage_client.presigned_get_url(object_key)
+    except TosStorageConfigError as exc:
+        logger.warning(
+            "Generated image TOS config unavailable, falling back to legacy volume: "
+            "filename=%s user_id=%s object_key=%s error=%s",
+            filename,
+            user_id,
+            object_key,
+            exc,
+        )
+        return None
+    except TosStorageError as exc:
+        logger.warning(
+            "Generated image TOS lookup failed: filename=%s user_id=%s object_key=%s error_type=%s error=%r",
+            filename,
+            user_id,
+            object_key,
+            type(exc).__name__,
+            exc,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="图片加载失败，请稍后重试。") from exc
+
+    logger.info(
+        "Serving generated image via TOS presigned URL: filename=%s user_id=%s object_key=%s expires=%s",
+        filename,
+        user_id,
+        object_key,
+        TOS_PRESIGNED_URL_EXPIRES_SECONDS,
+    )
+    return RedirectResponse(url=signed_url, status_code=status.HTTP_302_FOUND)
+
+
+def _serve_legacy_generated_image(filename: str, user_id: int) -> FileResponse:
+    user_dir = _generated_images_user_dir(user_id)
     image_path = (user_dir / filename).resolve()
     expected_parent = user_dir.resolve()
     exists = image_path.is_file()
@@ -227,7 +303,7 @@ async def generated_image(
             filename,
             image_path,
             exists,
-            current_user.id,
+            user_id,
         )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
@@ -239,7 +315,7 @@ async def generated_image(
             image_path,
             True,
             image_path.stat().st_size,
-            current_user.id,
+            user_id,
         )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在。")
 
@@ -252,7 +328,7 @@ async def generated_image(
         file_size,
         content_type,
         file_size,
-        current_user.id,
+        user_id,
     )
     return FileResponse(
         image_path,
@@ -562,6 +638,7 @@ async def generate(
     back_data = await _read_image(back_image, "请上传服装背面图。") if back_image else None
 
     try:
+        _require_sufficient_disk_space("sync", current_user.id)
         result = await _generate_product_assets(front_data, back_data)
 
         if not _is_complete_generation_success(result):
@@ -571,6 +648,7 @@ async def generate(
         saved_image_urls = await _persist_generated_images(
             result["images"][:4],
             user_id=current_user.id,
+            task_id="sync",
         )
         result["images"] = saved_image_urls
         for index, image_url in enumerate(saved_image_urls, start=1):
@@ -593,6 +671,9 @@ async def generate(
     except CozeWorkflowError as exc:
         logger.warning("Workflow generation failed: %s", exc)
         raise HTTPException(status_code=502, detail="AI生成失败，请稍后重试。") from exc
+    except LowDiskSpaceError as exc:
+        logger.warning("Low disk space blocked generation: %s", exc)
+        raise HTTPException(status_code=503, detail="生成服务空间不足，请稍后重试。") from exc
     except ImagePersistenceError as exc:
         logger.warning("Generated image persistence failed: %s", exc)
         raise HTTPException(status_code=502, detail="图片保存失败，请稍后重试。") from exc
@@ -640,6 +721,88 @@ def _require_generation_allowed(user_id: int) -> User:
     return user
 
 
+def _require_sufficient_disk_space(task_id: str, user_id: int) -> None:
+    volume_path = _configured_disk_path()
+    check_path = _nearest_existing_path(volume_path)
+    threshold_mb = _min_free_disk_mb()
+
+    try:
+        usage = shutil.disk_usage(check_path)
+    except OSError as exc:
+        logger.warning(
+            "Disk space check failed: task_id=%s user_id=%s volume_mount_path=%s "
+            "disk_check_path=%s error_type=%s error=%r",
+            task_id,
+            user_id,
+            volume_path,
+            check_path,
+            type(exc).__name__,
+            exc,
+        )
+        return
+
+    total_mb = usage.total // BYTES_PER_MB
+    used_mb = usage.used // BYTES_PER_MB
+    free_mb = usage.free // BYTES_PER_MB
+    logger.info(
+        "Disk space check: task_id=%s user_id=%s volume_mount_path=%s disk_check_path=%s disk_total_mb=%s "
+        "disk_used_mb=%s disk_free_mb=%s threshold_mb=%s",
+        task_id,
+        user_id,
+        volume_path,
+        check_path,
+        total_mb,
+        used_mb,
+        free_mb,
+        threshold_mb,
+    )
+
+    if free_mb < threshold_mb:
+        logger.warning(
+            "LOW_DISK_SPACE: task_id=%s user_id=%s volume_mount_path=%s disk_check_path=%s disk_total_mb=%s "
+            "disk_used_mb=%s disk_free_mb=%s threshold_mb=%s",
+            task_id,
+            user_id,
+            volume_path,
+            check_path,
+            total_mb,
+            used_mb,
+            free_mb,
+            threshold_mb,
+        )
+        raise LowDiskSpaceError("LOW_DISK_SPACE")
+
+
+def _disk_check_path() -> Path:
+    return _nearest_existing_path(_configured_disk_path())
+
+
+def _configured_disk_path() -> Path:
+    configured_path = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    return Path(configured_path) if configured_path else _persistent_data_root()
+
+
+def _nearest_existing_path(path: Path) -> Path:
+    current_path = path
+    while not current_path.exists():
+        parent = current_path.parent
+        if parent == current_path:
+            return Path.cwd()
+        current_path = parent
+    return current_path
+
+
+def _min_free_disk_mb() -> int:
+    raw_value = os.getenv("MIN_FREE_DISK_MB", "").strip()
+    if not raw_value:
+        return DEFAULT_MIN_FREE_DISK_MB
+    try:
+        return max(int(raw_value), 0)
+    except ValueError:
+        logger.warning("Invalid MIN_FREE_DISK_MB value=%r; using default=%s", raw_value, DEFAULT_MIN_FREE_DISK_MB)
+        return DEFAULT_MIN_FREE_DISK_MB
+
+
 def _is_admin_user(user: User) -> bool:
     return bool(user.is_admin)
 
@@ -659,6 +822,7 @@ async def _run_generate_task(
 
     try:
         _require_generation_allowed(user_id)
+        _require_sufficient_disk_space(task_id, user_id)
 
         result = await _generate_product_assets(front_data, back_data)
 
@@ -669,6 +833,7 @@ async def _run_generate_task(
         saved_image_urls = await _persist_generated_images(
             result["images"][:4],
             user_id=user_id,
+            task_id=task_id,
         )
         result["images"] = saved_image_urls
         for index, image_url in enumerate(saved_image_urls, start=1):
@@ -719,6 +884,8 @@ def _generation_task_error_message(exc: Exception) -> str:
     if isinstance(exc, HTTPException):
         detail = exc.detail
         return str(detail) if detail else "生成失败，请稍后重试。"
+    if isinstance(exc, LowDiskSpaceError):
+        return "生成服务空间不足，请稍后重试。"
     if isinstance(exc, ImagePersistenceError):
         return "图片保存失败，请稍后重试。"
     if isinstance(exc, TimeoutError):
@@ -732,12 +899,137 @@ def _generation_task_error_message(exc: Exception) -> str:
     return "生成失败，请稍后重试。"
 
 
-async def _persist_generated_images(source_urls: list[str], user_id: int) -> list[str]:
+async def _persist_generated_images(source_urls: list[str], user_id: int, task_id: str) -> list[str]:
     if len(source_urls) < 4:
         raise ImagePersistenceError("Expected 4 generated image URLs before persistence.")
 
+    if is_tos_storage_enabled():
+        return await _persist_generated_images_to_tos(source_urls, user_id, task_id)
+    return await _persist_generated_images_to_legacy_volume(source_urls, user_id)
+
+
+async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int, task_id: str) -> list[str]:
+    generation_id = uuid4().hex
+    uploaded_objects: list[tuple[int, str]] = []
+    saved_urls: list[str] = []
+    storage_client: TosStorageClient | None = None
+
+    try:
+        storage_client = TosStorageClient()
+        for index, source_url in enumerate(source_urls[:4], start=1):
+            image_name = f"data{index}"
+            try:
+                logger.info("%s resolve started", image_name)
+                image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
+            except Exception as exc:
+                logger.warning(
+                    "%s download failed: task_id=%s user_id=%s generation_id=%s "
+                    "error_type=%s error=%r",
+                    image_name,
+                    task_id,
+                    user_id,
+                    generation_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise ImagePersistenceError(f"{image_name} download failed.") from exc
+
+            logger.info(
+                "%s downloaded: task_id=%s user_id=%s generation_id=%s content_type=%s bytes=%s",
+                image_name,
+                task_id,
+                user_id,
+                generation_id,
+                content_type,
+                len(image_bytes),
+            )
+
+            extension = GENERATED_IMAGE_EXTENSIONS.get(content_type)
+            if not extension:
+                raise ImagePersistenceError(f"{image_name} unsupported content type: {content_type}")
+
+            _verify_generated_image_bytes(
+                image_bytes,
+                image_name=image_name,
+                expected_content_type=content_type,
+                task_id=task_id,
+                user_id=user_id,
+                generation_id=generation_id,
+            )
+
+            object_key = build_tos_object_key(user_id, generation_id, index, extension)
+            logger.info(
+                "TOS upload started: task_id=%s user_id=%s generation_id=%s object_key=%s image_index=%s",
+                task_id,
+                user_id,
+                generation_id,
+                object_key,
+                index,
+            )
+            try:
+                storage_client.put_image(object_key, image_bytes, content_type)
+            except TosStorageError as exc:
+                logger.warning(
+                    "TOS upload failed: task_id=%s user_id=%s generation_id=%s "
+                    "object_key=%s image_index=%s error_type=%s error=%r",
+                    task_id,
+                    user_id,
+                    generation_id,
+                    object_key,
+                    index,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise ImagePersistenceError(f"{image_name} TOS upload failed.") from exc
+
+            uploaded_objects.append((index, object_key))
+            filename = f"{generation_id}_{index}{extension}"
+            saved_urls.append(f"/api/generated-images/{filename}")
+            logger.info(
+                "TOS upload success: task_id=%s user_id=%s generation_id=%s object_key=%s image_index=%s",
+                task_id,
+                user_id,
+                generation_id,
+                object_key,
+                index,
+            )
+    except Exception as exc:
+        _cleanup_partial_tos_uploads(
+            storage_client,
+            uploaded_objects,
+            task_id=task_id,
+            user_id=user_id,
+            generation_id=generation_id,
+        )
+        if isinstance(exc, ImagePersistenceError):
+            raise
+        logger.warning(
+            "Generated image TOS persistence failed: task_id=%s user_id=%s generation_id=%s "
+            "error_type=%s error=%r",
+            task_id,
+            user_id,
+            generation_id,
+            type(exc).__name__,
+            exc,
+        )
+        raise ImagePersistenceError("Generated image TOS persistence failed.") from exc
+
+    if len(saved_urls) != 4:
+        _cleanup_partial_tos_uploads(
+            storage_client,
+            uploaded_objects,
+            task_id=task_id,
+            user_id=user_id,
+            generation_id=generation_id,
+        )
+        raise ImagePersistenceError("Not all generated images were uploaded to TOS.")
+
+    return saved_urls
+
+
+async def _persist_generated_images_to_legacy_volume(source_urls: list[str], user_id: int) -> list[str]:
     user_dir = _generated_images_user_dir(user_id)
-    task_id = uuid4().hex
+    generation_id = uuid4().hex
     saved_paths: list[Path] = []
     saved_urls: list[str] = []
 
@@ -768,7 +1060,7 @@ async def _persist_generated_images(source_urls: list[str], user_id: int) -> lis
             if not extension:
                 raise ImagePersistenceError(f"{image_name} unsupported content type: {content_type}")
 
-            filename = f"{task_id}_{index}{extension}"
+            filename = f"{generation_id}_{index}{extension}"
             image_path = user_dir / filename
             try:
                 image_path.write_bytes(image_bytes)
@@ -806,10 +1098,14 @@ async def _persist_generated_images(source_urls: list[str], user_id: int) -> lis
 
 
 def _generated_images_root() -> Path:
+    return _persistent_data_root() / "generated_images"
+
+
+def _persistent_data_root() -> Path:
     volume_mount_path = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
     if volume_mount_path:
-        return Path(volume_mount_path) / "generated_images"
-    return BASE_DIR / "storage" / "generated_images"
+        return Path(volume_mount_path)
+    return BASE_DIR / "storage"
 
 
 def _generated_images_user_dir(user_id: int) -> Path:
@@ -827,6 +1123,45 @@ def _content_type_from_generated_filename(filename: str) -> str:
         ".webp": "image/webp",
         ".gif": "image/gif",
     }.get(Path(filename).suffix.lower(), "")
+
+
+def _verify_generated_image_bytes(
+    image_bytes: bytes,
+    *,
+    image_name: str,
+    expected_content_type: str,
+    task_id: str,
+    user_id: int,
+    generation_id: str,
+) -> None:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            format_name = img.format
+            img.verify()
+        logger.info(
+            "%s image verify success: task_id=%s user_id=%s generation_id=%s "
+            "format=%s expected_content_type=%s size=%s",
+            image_name,
+            task_id,
+            user_id,
+            generation_id,
+            format_name,
+            expected_content_type,
+            len(image_bytes),
+        )
+    except (OSError, UnidentifiedImageError) as exc:
+        logger.warning(
+            "%s image verify failed: task_id=%s user_id=%s generation_id=%s "
+            "expected_content_type=%s error_type=%s error=%r",
+            image_name,
+            task_id,
+            user_id,
+            generation_id,
+            expected_content_type,
+            type(exc).__name__,
+            exc,
+        )
+        raise ImagePersistenceError(f"{image_name} image verify failed.") from exc
 
 
 def _verify_persisted_generated_image(path: Path, image_name: str, expected_content_type: str) -> None:
@@ -865,6 +1200,71 @@ def _cleanup_incomplete_generated_images(paths: list[Path]) -> None:
                 type(exc).__name__,
                 exc,
             )
+
+
+def _cleanup_partial_tos_uploads(
+    storage_client: TosStorageClient | None,
+    uploaded_objects: list[tuple[int, str]],
+    *,
+    task_id: str,
+    user_id: int,
+    generation_id: str,
+) -> None:
+    if not uploaded_objects:
+        return
+
+    logger.info(
+        "TOS partial cleanup started: task_id=%s user_id=%s generation_id=%s object_count=%s",
+        task_id,
+        user_id,
+        generation_id,
+        len(uploaded_objects),
+    )
+
+    if storage_client is None:
+        logger.warning(
+            "TOS partial cleanup failed: task_id=%s user_id=%s generation_id=%s reason=missing_client",
+            task_id,
+            user_id,
+            generation_id,
+        )
+        return
+
+    cleanup_failed = False
+    for image_index, object_key in uploaded_objects:
+        try:
+            storage_client.delete_object(object_key)
+            logger.info(
+                "TOS partial cleanup success: task_id=%s user_id=%s generation_id=%s "
+                "object_key=%s image_index=%s",
+                task_id,
+                user_id,
+                generation_id,
+                object_key,
+                image_index,
+            )
+        except TosStorageError as exc:
+            cleanup_failed = True
+            logger.warning(
+                "TOS partial cleanup failed: task_id=%s user_id=%s generation_id=%s "
+                "object_key=%s image_index=%s error_type=%s error=%r",
+                task_id,
+                user_id,
+                generation_id,
+                object_key,
+                image_index,
+                type(exc).__name__,
+                exc,
+            )
+
+    if not cleanup_failed:
+        logger.info(
+            "TOS partial cleanup success: task_id=%s user_id=%s generation_id=%s object_count=%s",
+            task_id,
+            user_id,
+            generation_id,
+            len(uploaded_objects),
+        )
 
 
 async def _fetch_trusted_image(source_url: str, image_name: str) -> tuple[bytes, str]:
