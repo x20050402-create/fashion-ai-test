@@ -6,10 +6,10 @@ from backend.image_storage import build_tos_object_key
 
 
 class TosUploadWorkerTest(unittest.TestCase):
-    def test_tos_upload_worker_count_is_serial(self) -> None:
-        self.assertEqual(main.TOS_PARALLEL_UPLOAD_WORKERS, 1)
+    def test_tos_upload_worker_count_matches_production(self) -> None:
+        self.assertEqual(main.TOS_PARALLEL_UPLOAD_WORKERS, 4)
 
-    def test_four_images_still_enter_upload_flow_in_order(self) -> None:
+    def test_four_images_still_enter_upload_flow_with_stable_mapping(self) -> None:
         upload_items = _upload_items()
         call_order: list[int] = []
 
@@ -31,9 +31,10 @@ class TosUploadWorkerTest(unittest.TestCase):
                 generation_id="generation-1",
             )
 
-        self.assertEqual(call_order, [1, 2, 3, 4])
-        self.assertEqual([result.image_index for result in batch.results], [1, 2, 3, 4])
-        self.assertEqual([result.filename for result in batch.results], [f"image_{index}.png" for index in range(1, 5)])
+        sorted_results = sorted(batch.results, key=lambda result: result.image_index)
+        self.assertEqual(sorted(call_order), [1, 2, 3, 4])
+        self.assertEqual([result.image_index for result in sorted_results], [1, 2, 3, 4])
+        self.assertEqual([result.filename for result in sorted_results], [f"image_{index}.png" for index in range(1, 5)])
         self.assertTrue(all(result.success for result in batch.results))
 
     def test_upload_failure_preserves_existing_batch_error_result(self) -> None:
