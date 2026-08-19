@@ -9,7 +9,12 @@ from typing import Any
 import httpx
 from PIL import Image, UnidentifiedImageError
 
-from ..config import get_gemini_api_key, get_gemini_vision_model_name, get_gemini_vision_timeout_seconds
+from ..config import (
+    get_gemini_api_key,
+    get_gemini_http_proxy,
+    get_gemini_vision_model_name,
+    get_gemini_vision_timeout_seconds,
+)
 from ..schemas import (
     FASHION_ANALYSIS_FIELDS,
     FashionAnalysis,
@@ -21,6 +26,7 @@ from ..schemas import (
 GEMINI_GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 SUPPORTED_IMAGE_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
 FASHION_ANALYSIS_SCHEMA_VERSION = "fashion_analysis.v1"
+GEMINI_REQUEST_HEADERS = {"Accept-Encoding": "identity"}
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +104,20 @@ class GeminiVisionProvider:
 
         try:
             if self.http_client is not None:
-                response = await self.http_client.post(url, params={"key": api_key}, json=body)
+                response = await self.http_client.post(
+                    url,
+                    params={"key": api_key},
+                    headers=_request_headers(),
+                    json=body,
+                )
             else:
-                timeout = httpx.Timeout(self._timeout_seconds())
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(url, params={"key": api_key}, json=body)
+                async with httpx.AsyncClient(**self._http_client_kwargs()) as client:
+                    response = await client.post(
+                        url,
+                        params={"key": api_key},
+                        headers=_request_headers(),
+                        json=body,
+                    )
         except httpx.TimeoutException as exc:
             elapsed = time.perf_counter() - started_at
             self._set_diagnostics(
@@ -204,6 +219,19 @@ class GeminiVisionProvider:
     def _timeout_seconds(self) -> float:
         return self.timeout_seconds if self.timeout_seconds is not None else get_gemini_vision_timeout_seconds()
 
+    def _http_proxy(self) -> str:
+        return get_gemini_http_proxy()
+
+    def _http_client_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self._timeout_seconds()),
+            "trust_env": False,
+        }
+        proxy = self._http_proxy()
+        if proxy:
+            kwargs["proxy"] = proxy
+        return kwargs
+
     def _build_request_body(
         self,
         front_image: GenerationImageInput,
@@ -245,6 +273,10 @@ class GeminiVisionProvider:
             raw_error_type=raw_error_type,
             model=self._model(),
         )
+
+
+def _request_headers() -> dict[str, str]:
+    return dict(GEMINI_REQUEST_HEADERS)
 
 
 def _validate_image_input(image: GenerationImageInput, *, image_name: str) -> None:

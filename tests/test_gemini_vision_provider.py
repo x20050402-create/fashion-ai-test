@@ -1,6 +1,8 @@
 import io
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 import httpx
 from PIL import Image
@@ -115,6 +117,7 @@ class GeminiVisionProviderTest(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request: httpx.Request) -> httpx.Response:
             captured["url"] = str(request.url)
+            captured["headers"] = dict(request.headers)
             captured["body"] = json.loads(request.content.decode("utf-8"))
             return httpx.Response(200, json=_gemini_response(_valid_analysis_payload()))
 
@@ -130,6 +133,30 @@ class GeminiVisionProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
         self.assertNotIn("metadata", parts[1])
         self.assertIn("Do not invent or infer back-side structure", parts[0]["text"])
+        self.assertEqual(captured["headers"].get("accept-encoding"), "identity")
+
+    def test_http_client_kwargs_ignore_system_proxy_without_gemini_proxy(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "HTTP_PROXY": "http://127.0.0.1:7890",
+                "HTTPS_PROXY": "http://127.0.0.1:7890",
+                "ALL_PROXY": "http://127.0.0.1:9",
+                "GEMINI_HTTP_PROXY": "",
+            },
+            clear=False,
+        ):
+            kwargs = GeminiVisionProvider(timeout_seconds=3)._http_client_kwargs()
+
+        self.assertFalse(kwargs["trust_env"])
+        self.assertNotIn("proxy", kwargs)
+
+    def test_http_client_kwargs_use_explicit_gemini_proxy(self) -> None:
+        with patch.dict(os.environ, {"GEMINI_HTTP_PROXY": "http://proxy.example:8080"}, clear=False):
+            kwargs = GeminiVisionProvider(timeout_seconds=3)._http_client_kwargs()
+
+        self.assertFalse(kwargs["trust_env"])
+        self.assertEqual(kwargs["proxy"], "http://proxy.example:8080")
 
 
 def _provider_with_response(response_payload: dict) -> GeminiVisionProvider:

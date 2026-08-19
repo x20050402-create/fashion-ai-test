@@ -31,3 +31,7 @@ def get_gemini_vision_timeout_seconds() -> float:
         return max(float(raw_value), 1.0)
     except ValueError:
         return float(DEFAULT_GEMINI_VISION_TIMEOUT_SECONDS)
+
+
+def get_gemini_http_proxy() -> str:
+    return os.getenv("GEMINI_HTTP_PROXY", "").strip()
