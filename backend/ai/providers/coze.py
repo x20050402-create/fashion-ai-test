@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -5,6 +6,7 @@ from typing import Any
 
 from ...coze_client import UploadedFileData, run_workflow, upload_file
 from ..config import get_marketing_provider_name, get_vision_provider_name
+from ..footwear import select_footwear
 from ..model_pose import ModelPoseSelectionResult, ModelSelector, PoseSelector, model_pose_to_coze_parameters
 from ..schemas import (
     FASHION_ANALYSIS_FIELDS,
@@ -56,11 +58,13 @@ class CozeProvider:
         vision_context = await self._build_vision_workflow_context(request)
         marketing_context = await self._build_marketing_workflow_context(vision_context.fashion_analysis)
         model_pose_context = self._build_model_pose_workflow_context()
+        footwear_context = self._build_footwear_workflow_context(vision_context.fashion_analysis)
         workflow_parameters = _with_marketing_mode(
             vision_context.extra_parameters,
             marketing_context.coze_marketing_mode,
         )
         workflow_parameters.update(model_pose_context.extra_parameters)
+        workflow_parameters.update(footwear_context.extra_parameters)
 
         front_file_id = await upload_file(
             _to_coze_uploaded_file(request.front_image),
@@ -261,6 +265,22 @@ class CozeProvider:
         )
         return ModelPoseWorkflowContext(extra_parameters=parameters)
 
+    def _build_footwear_workflow_context(self, fashion_analysis: FashionAnalysis | None) -> "FootwearWorkflowContext":
+        product_type, style_tags = _footwear_inputs_from_fashion_analysis(fashion_analysis)
+        shoe = select_footwear(product_type, style_tags)
+        logger.info(
+            "Footwear selection succeeded: shoe_id=%s product_type_present=%s style_tags_present=%s",
+            shoe.get("shoe_id", ""),
+            bool(product_type),
+            bool(style_tags),
+        )
+        return FootwearWorkflowContext(
+            extra_parameters={
+                "shoe": json.dumps(shoe, ensure_ascii=False),
+            },
+            shoe=shoe,
+        )
+
 
 @dataclass(frozen=True)
 class VisionWorkflowContext:
@@ -282,6 +302,12 @@ class MarketingWorkflowContext:
 @dataclass(frozen=True)
 class ModelPoseWorkflowContext:
     extra_parameters: dict[str, str]
+
+
+@dataclass(frozen=True)
+class FootwearWorkflowContext:
+    extra_parameters: dict[str, str]
+    shoe: dict[str, str]
 
 
 def _to_coze_uploaded_file(image: GenerationImageInput) -> UploadedFileData:
@@ -351,6 +377,21 @@ def _with_marketing_mode(extra_parameters: dict[str, str] | None, marketing_mode
 
 def _style_tags_to_coze_string(style_tags: list[str]) -> str:
     return "、".join(tag.strip() for tag in style_tags if tag.strip())
+
+
+def _footwear_inputs_from_fashion_analysis(fashion_analysis: FashionAnalysis | None) -> tuple[str, list[str]]:
+    if fashion_analysis is None:
+        return "", []
+
+    product_type = getattr(fashion_analysis, "product_type", "")
+    if not isinstance(product_type, str):
+        product_type = ""
+
+    style_tags = getattr(fashion_analysis, "style_tags", [])
+    if not isinstance(style_tags, list) or not all(isinstance(tag, str) for tag in style_tags):
+        style_tags = []
+
+    return product_type, list(style_tags)
 
 
 def _fashion_analysis_fields_complete(fashion_analysis: FashionAnalysis) -> bool:
