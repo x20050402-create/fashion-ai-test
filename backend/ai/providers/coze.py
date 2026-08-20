@@ -5,6 +5,7 @@ from typing import Any
 
 from ...coze_client import UploadedFileData, run_workflow, upload_file
 from ..config import get_marketing_provider_name, get_vision_provider_name
+from ..model_pose import ModelPoseSelectionResult, ModelSelector, PoseSelector, model_pose_to_coze_parameters
 from ..schemas import (
     FASHION_ANALYSIS_FIELDS,
     FashionAnalysis,
@@ -41,19 +42,25 @@ class CozeProvider:
         qwen_marketing_provider: QwenMarketingProvider | None = None,
         vision_provider_name: str | None = None,
         marketing_provider_name: str | None = None,
+        model_selector: ModelSelector | None = None,
+        pose_selector: PoseSelector | None = None,
     ) -> None:
         self._gemini_provider = gemini_provider
         self._qwen_marketing_provider = qwen_marketing_provider
         self._vision_provider_name = vision_provider_name
         self._marketing_provider_name = marketing_provider_name
+        self._model_selector = model_selector
+        self._pose_selector = pose_selector
 
     async def generate_product_assets(self, request: GenerationRequest) -> GenerationResult:
         vision_context = await self._build_vision_workflow_context(request)
         marketing_context = await self._build_marketing_workflow_context(vision_context.fashion_analysis)
+        model_pose_context = self._build_model_pose_workflow_context()
         workflow_parameters = _with_marketing_mode(
             vision_context.extra_parameters,
             marketing_context.coze_marketing_mode,
         )
+        workflow_parameters.update(model_pose_context.extra_parameters)
 
         front_file_id = await upload_file(
             _to_coze_uploaded_file(request.front_image),
@@ -230,6 +237,30 @@ class CozeProvider:
             fallback_used=False,
         )
 
+    def _build_model_pose_workflow_context(self) -> "ModelPoseWorkflowContext":
+        try:
+            model_selector = self._model_selector or ModelSelector()
+            pose_selector = self._pose_selector or PoseSelector()
+            selected_model = model_selector.select_random()
+            selected_pose = pose_selector.select_random()
+            selection = ModelPoseSelectionResult(model=selected_model, pose=selected_pose)
+            parameters = model_pose_to_coze_parameters(selection)
+        except Exception as exc:
+            logger.warning(
+                "Model pose selection fallback used: model_pose_ready=%s error_type=%s",
+                "0",
+                type(exc).__name__,
+            )
+            return ModelPoseWorkflowContext(extra_parameters={"model_pose_ready": "0"})
+
+        logger.info(
+            "Model pose selection succeeded: model_pose_ready=%s selected_model_id=%s selected_pose_id=%s",
+            "1",
+            selected_model.model_id,
+            selected_pose.pose_id,
+        )
+        return ModelPoseWorkflowContext(extra_parameters=parameters)
+
 
 @dataclass(frozen=True)
 class VisionWorkflowContext:
@@ -246,6 +277,11 @@ class MarketingWorkflowContext:
     qwen_elapsed: float = 0.0
     fallback_used: bool = False
     error_type: str = ""
+
+
+@dataclass(frozen=True)
+class ModelPoseWorkflowContext:
+    extra_parameters: dict[str, str]
 
 
 def _to_coze_uploaded_file(image: GenerationImageInput) -> UploadedFileData:

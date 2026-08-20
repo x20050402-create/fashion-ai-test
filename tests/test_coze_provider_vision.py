@@ -28,7 +28,8 @@ class CozeProviderVisionTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(gemini_provider.call_count, 0)
-        self.assertEqual(captured["extra_parameters"], {"marketing_mode": "coze"})
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
+        self.assertNotIn("vision_ready", captured["extra_parameters"])
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
 
     async def test_vision_provider_gemini_success_sends_mapped_string_parameters(self) -> None:
@@ -80,7 +81,8 @@ class CozeProviderVisionTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(gemini_provider.call_count, 1)
-        self.assertEqual(captured["extra_parameters"], {"marketing_mode": "coze"})
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
+        self.assertNotIn("vision_ready", captured["extra_parameters"])
         self.assertTrue(result.success)
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
 
