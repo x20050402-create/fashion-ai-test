@@ -7,23 +7,20 @@ from backend.ai.schemas import FashionAnalysis, GenerationImageInput, Generation
 
 
 class CozeProviderFootwearTest(unittest.IsolatedAsyncioTestCase):
-    async def test_gemini_dress_analysis_sends_s004_shoe_to_workflow(self) -> None:
+    async def test_gemini_dress_analysis_sends_s001_shoe_to_workflow(self) -> None:
         shoe = await _captured_shoe(_analysis(product_type="连衣裙", style_tags=["夏季", "轻盈", "度假"]))
 
-        self.assertEqual(shoe["shoe_id"], "S004")
-        self.assertEqual(set(shoe), _shoe_fields())
+        _assert_s001(self, shoe)
 
-    async def test_gemini_commute_suit_analysis_sends_s002_shoe_to_workflow(self) -> None:
+    async def test_gemini_commute_suit_analysis_sends_s001_shoe_to_workflow(self) -> None:
         shoe = await _captured_shoe(_analysis(product_type="西装", style_tags=["通勤", "轻熟"]))
 
-        self.assertEqual(shoe["shoe_id"], "S002")
-        self.assertEqual(set(shoe), _shoe_fields())
+        _assert_s001(self, shoe)
 
     async def test_gemini_sweatshirt_analysis_sends_s001_shoe_to_workflow(self) -> None:
         shoe = await _captured_shoe(_analysis(product_type="卫衣", style_tags=["休闲"]))
 
-        self.assertEqual(shoe["shoe_id"], "S001")
-        self.assertEqual(set(shoe), _shoe_fields())
+        _assert_s001(self, shoe)
 
     async def test_gemini_failure_sends_default_s001_shoe_without_breaking_fallback(self) -> None:
         captured: dict[str, object] = {}
@@ -42,7 +39,7 @@ class CozeProviderFootwearTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         parameters = captured["extra_parameters"]
         shoe = json.loads(parameters["shoe"])
-        self.assertEqual(shoe["shoe_id"], "S001")
+        _assert_s001(self, shoe)
         self.assertNotIn("vision_ready", parameters)
 
 
@@ -110,6 +107,12 @@ def _shoe_fields() -> set[str]:
         "shoe_prompt",
         "shoe_lock",
     }
+
+
+def _assert_s001(test_case: unittest.TestCase, shoe: dict[str, str]) -> None:
+    test_case.assertEqual(shoe["shoe_id"], "S001")
+    test_case.assertEqual(shoe["shoe_name"], "极简小白鞋")
+    test_case.assertEqual(set(shoe), _shoe_fields())
 
 
 class _FakeGeminiProvider:
