@@ -16,8 +16,18 @@ FASHION_ANALYSIS_FIELDS = (
     "style_tags",
 )
 
+MARKETING_COPY_FIELDS = (
+    "xiaohongshu_titles",
+    "xiaohongshu_content",
+    "wechat_copy",
+)
+
 
 class FashionAnalysisSchemaError(ValueError):
+    pass
+
+
+class MarketingCopySchemaError(ValueError):
     pass
 
 
@@ -90,6 +100,61 @@ class FashionAnalysis:
 
     def to_dict(self) -> dict[str, Any]:
         return {field_name: getattr(self, field_name) for field_name in FASHION_ANALYSIS_FIELDS}
+
+
+@dataclass(frozen=True)
+class MarketingCopy:
+    xiaohongshu_titles: list[str]
+    xiaohongshu_content: str
+    wechat_copy: str
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "MarketingCopy":
+        if not isinstance(value, dict):
+            raise MarketingCopySchemaError("MarketingCopy payload must be an object.")
+
+        missing_fields = [field_name for field_name in MARKETING_COPY_FIELDS if field_name not in value]
+        if missing_fields:
+            raise MarketingCopySchemaError(
+                f"MarketingCopy payload is missing required fields: {', '.join(missing_fields)}"
+            )
+
+        unexpected_fields = sorted(set(value) - set(MARKETING_COPY_FIELDS))
+        if unexpected_fields:
+            raise MarketingCopySchemaError(
+                f"MarketingCopy payload contains unexpected fields: {', '.join(unexpected_fields)}"
+            )
+
+        titles = value["xiaohongshu_titles"]
+        if not isinstance(titles, list):
+            raise MarketingCopySchemaError("MarketingCopy field xiaohongshu_titles must be a string array.")
+        if len(titles) != 3:
+            raise MarketingCopySchemaError("MarketingCopy field xiaohongshu_titles must contain exactly 3 titles.")
+        if not all(isinstance(title, str) for title in titles):
+            raise MarketingCopySchemaError("MarketingCopy field xiaohongshu_titles must contain only strings.")
+        if any(not title.strip() for title in titles):
+            raise MarketingCopySchemaError("MarketingCopy field xiaohongshu_titles must not contain empty titles.")
+
+        xiaohongshu_content = value["xiaohongshu_content"]
+        if not isinstance(xiaohongshu_content, str) or not xiaohongshu_content.strip():
+            raise MarketingCopySchemaError("MarketingCopy field xiaohongshu_content must be a non-empty string.")
+
+        wechat_copy = value["wechat_copy"]
+        if not isinstance(wechat_copy, str) or not wechat_copy.strip():
+            raise MarketingCopySchemaError("MarketingCopy field wechat_copy must be a non-empty string.")
+
+        return cls(
+            xiaohongshu_titles=list(titles),
+            xiaohongshu_content=xiaohongshu_content,
+            wechat_copy=wechat_copy,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "xiaohongshu_titles": list(self.xiaohongshu_titles),
+            "xiaohongshu_content": self.xiaohongshu_content,
+            "wechat_copy": self.wechat_copy,
+        }
 
 
 @dataclass(frozen=True)
