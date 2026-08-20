@@ -93,7 +93,40 @@ GENERATED_IMAGE_EXTENSIONS = {
 }
 DEFAULT_MIN_FREE_DISK_MB = 100
 BYTES_PER_MB = 1024 * 1024
-TOS_PARALLEL_UPLOAD_WORKERS = 4
+DEFAULT_TOS_UPLOAD_WORKERS = 2
+MIN_TOS_UPLOAD_WORKERS = 1
+MAX_TOS_UPLOAD_WORKERS = 4
+
+
+def _get_tos_upload_workers() -> int:
+    raw_value = os.getenv("TOS_UPLOAD_WORKERS", "").strip()
+    if not raw_value:
+        return DEFAULT_TOS_UPLOAD_WORKERS
+
+    try:
+        workers = int(raw_value)
+    except ValueError:
+        logger.warning(
+            "Invalid TOS_UPLOAD_WORKERS value; using default: value=%r default=%s",
+            raw_value,
+            DEFAULT_TOS_UPLOAD_WORKERS,
+        )
+        return DEFAULT_TOS_UPLOAD_WORKERS
+
+    if MIN_TOS_UPLOAD_WORKERS <= workers <= MAX_TOS_UPLOAD_WORKERS:
+        return workers
+
+    logger.warning(
+        "TOS_UPLOAD_WORKERS out of range; using default: value=%s min=%s max=%s default=%s",
+        workers,
+        MIN_TOS_UPLOAD_WORKERS,
+        MAX_TOS_UPLOAD_WORKERS,
+        DEFAULT_TOS_UPLOAD_WORKERS,
+    )
+    return DEFAULT_TOS_UPLOAD_WORKERS
+
+
+TOS_PARALLEL_UPLOAD_WORKERS = _get_tos_upload_workers()
 IMAGE_PROXY_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "User-Agent": "Mozilla/5.0 (compatible; AIClothingImageProxy/1.0)",
@@ -1363,11 +1396,13 @@ def _upload_tos_images_in_parallel(
     generation_id: str,
 ) -> TosUploadBatchResult:
     logger.info(
-        "TOS parallel upload batch started: task_id=%s user_id=%s generation_id=%s image_count=%s",
+        "TOS parallel upload batch started: task_id=%s user_id=%s generation_id=%s image_count=%s "
+        "tos_upload_workers=%s",
         task_id,
         user_id,
         generation_id,
         len(upload_items),
+        TOS_PARALLEL_UPLOAD_WORKERS,
     )
 
     batch_started_at = time.perf_counter()

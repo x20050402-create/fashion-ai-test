@@ -6,8 +6,23 @@ from backend.image_storage import build_tos_object_key
 
 
 class TosUploadWorkerTest(unittest.TestCase):
-    def test_tos_upload_worker_count_matches_production(self) -> None:
-        self.assertEqual(main.TOS_PARALLEL_UPLOAD_WORKERS, 4)
+    def test_tos_upload_worker_count_uses_default_production_value(self) -> None:
+        self.assertEqual(main.DEFAULT_TOS_UPLOAD_WORKERS, 2)
+        self.assertEqual(main.TOS_PARALLEL_UPLOAD_WORKERS, 2)
+
+    def test_tos_upload_workers_env_defaults_to_two_when_unset(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(main._get_tos_upload_workers(), 2)
+
+    def test_tos_upload_workers_env_accepts_valid_values(self) -> None:
+        for value, expected in (("1", 1), ("2", 2), ("4", 4)):
+            with self.subTest(value=value), patch.dict("os.environ", {"TOS_UPLOAD_WORKERS": value}, clear=False):
+                self.assertEqual(main._get_tos_upload_workers(), expected)
+
+    def test_tos_upload_workers_env_falls_back_for_invalid_values(self) -> None:
+        for value in ("0", "5", "not-a-number"):
+            with self.subTest(value=value), patch.dict("os.environ", {"TOS_UPLOAD_WORKERS": value}, clear=False):
+                self.assertEqual(main._get_tos_upload_workers(), 2)
 
     def test_four_images_still_enter_upload_flow_with_stable_mapping(self) -> None:
         upload_items = _upload_items()
