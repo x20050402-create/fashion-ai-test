@@ -421,13 +421,6 @@ function renderGenerationHistory(generations) {
     time.textContent = formatBeijingDateTime(generation.created_at);
     header.appendChild(time);
 
-    const detailButton = document.createElement("button");
-    detailButton.className = "secondary-button";
-    detailButton.type = "button";
-    detailButton.textContent = "查看详情";
-    detailButton.addEventListener("click", () => loadGenerationDetail(generation.generation_id));
-    header.appendChild(detailButton);
-
     card.appendChild(header);
     card.appendChild(createHistoryImageGrid(generation.images || [], generation.generation_id, true));
     historyList.appendChild(card);
