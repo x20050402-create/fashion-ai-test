@@ -12,10 +12,15 @@ from backend.ai.schemas import FashionAnalysis, GenerationImageInput, Generation
 class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
     async def test_marketing_provider_coze_does_not_call_qwen_and_uses_coze_marketing(self) -> None:
         qwen_provider = _FakeQwenMarketingProvider(_qwen_marketing())
+        captured: dict[str, object] = {}
+
+        async def fake_run_workflow(front_file_id: str, back_file_id: str, extra_parameters=None):
+            captured["extra_parameters"] = extra_parameters
+            return _workflow_result()
 
         with (
             patch("backend.ai.providers.coze.upload_file", side_effect=_fake_upload_file),
-            patch("backend.ai.providers.coze.run_workflow", return_value=_workflow_result()),
+            patch("backend.ai.providers.coze.run_workflow", side_effect=fake_run_workflow),
         ):
             provider = CozeProvider(
                 gemini_provider=_FakeGeminiProvider(_valid_analysis()),
@@ -26,16 +31,22 @@ class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(qwen_provider.call_count, 0)
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
         self.assertEqual(result.marketing, _coze_marketing())
         self.assertEqual(result.provider_metadata["marketing_provider"], "coze")
         self.assertFalse(result.provider_metadata["marketing_fallback_used"])
 
     async def test_marketing_provider_qwen_success_uses_qwen_marketing(self) -> None:
         qwen_provider = _FakeQwenMarketingProvider(_qwen_marketing())
+        captured: dict[str, object] = {}
+
+        async def fake_run_workflow(front_file_id: str, back_file_id: str, extra_parameters=None):
+            captured["extra_parameters"] = extra_parameters
+            return _workflow_result(marketing={})
 
         with (
             patch("backend.ai.providers.coze.upload_file", side_effect=_fake_upload_file),
-            patch("backend.ai.providers.coze.run_workflow", return_value=_workflow_result()),
+            patch("backend.ai.providers.coze.run_workflow", side_effect=fake_run_workflow),
         ):
             provider = CozeProvider(
                 gemini_provider=_FakeGeminiProvider(_valid_analysis()),
@@ -46,23 +57,24 @@ class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(qwen_provider.call_count, 1)
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "qwen")
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
         self.assertEqual(result.marketing, _qwen_marketing().to_dict())
         self.assertEqual(result.provider_metadata["marketing_provider"], "qwen")
         self.assertFalse(result.provider_metadata["marketing_fallback_used"])
         self.assertTrue(result.provider_metadata["qwen_marketing_schema_valid"])
+        self.assertEqual(result.provider_metadata["coze_marketing_mode"], "qwen")
 
-    async def test_qwen_and_coze_workflow_start_in_parallel(self) -> None:
+    async def test_qwen_completes_before_coze_workflow_starts(self) -> None:
         events: list[str] = []
-        qwen_provider = _BlockingQwenMarketingProvider(_qwen_marketing(), events)
+        qwen_provider = _OrderedQwenMarketingProvider(_qwen_marketing(), events)
 
         async def fake_run_workflow(front_file_id: str, back_file_id: str, extra_parameters=None):
             events.append("coze_start")
-            self.assertTrue(qwen_provider.started)
-            self.assertFalse(qwen_provider.finished)
-            qwen_provider.allow_finish.set()
+            self.assertTrue(qwen_provider.finished)
+            self.assertEqual(extra_parameters["marketing_mode"], "qwen")
             await asyncio.sleep(0)
-            return _workflow_result()
+            return _workflow_result(marketing={})
 
         with (
             patch("backend.ai.providers.coze.upload_file", side_effect=_fake_upload_file_with_yield),
@@ -78,37 +90,52 @@ class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.marketing, _qwen_marketing().to_dict())
         self.assertLess(events.index("qwen_start"), events.index("coze_start"))
-        self.assertLess(events.index("coze_start"), events.index("qwen_finish"))
+        self.assertLess(events.index("qwen_finish"), events.index("coze_start"))
+
+    async def test_qwen_success_calls_marketing_provider_once(self) -> None:
+        qwen_provider = _FakeQwenMarketingProvider(_qwen_marketing())
+
+        await self._generate_with_qwen_provider(qwen_provider, workflow_result=_workflow_result(marketing={}))
+
+        self.assertEqual(qwen_provider.call_count, 1)
 
     async def test_qwen_http_failure_falls_back_to_coze_marketing(self) -> None:
         qwen_provider = _FailingQwenMarketingProvider(
             QwenMarketingRequestError("request failed", error_type="HTTPStatusError", http_status=500)
         )
 
-        result = await self._generate_with_qwen_provider(qwen_provider)
+        captured: dict[str, object] = {}
+
+        result = await self._generate_with_qwen_provider(qwen_provider, captured=captured)
 
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
         self.assertEqual(result.marketing, _coze_marketing())
         self.assertEqual(result.provider_metadata["marketing_provider"], "coze")
         self.assertTrue(result.provider_metadata["marketing_fallback_used"])
         self.assertEqual(result.provider_metadata["marketing_error_type"], "QwenMarketingRequestError")
+        self.assertEqual(result.provider_metadata["coze_marketing_mode"], "coze")
 
     async def test_qwen_timeout_falls_back_to_coze_marketing(self) -> None:
         qwen_provider = _FailingQwenMarketingProvider(
             QwenMarketingTimeoutError("timed out", error_type="TimeoutException")
         )
+        captured: dict[str, object] = {}
 
-        result = await self._generate_with_qwen_provider(qwen_provider)
+        result = await self._generate_with_qwen_provider(qwen_provider, captured=captured)
 
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
         self.assertEqual(result.marketing, _coze_marketing())
         self.assertTrue(result.provider_metadata["marketing_fallback_used"])
         self.assertEqual(result.provider_metadata["marketing_error_type"], "QwenMarketingTimeoutError")
 
     async def test_qwen_schema_failure_falls_back_to_coze_marketing(self) -> None:
         qwen_provider = _FailingQwenMarketingProvider(MarketingCopySchemaError("schema failed"))
+        captured: dict[str, object] = {}
 
-        result = await self._generate_with_qwen_provider(qwen_provider)
+        result = await self._generate_with_qwen_provider(qwen_provider, captured=captured)
 
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
         self.assertEqual(result.marketing, _coze_marketing())
         self.assertTrue(result.provider_metadata["marketing_fallback_used"])
         self.assertEqual(result.provider_metadata["marketing_error_type"], "MarketingCopySchemaError")
@@ -134,22 +161,29 @@ class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(qwen_provider.call_count, 0)
-        self.assertIsNone(captured["extra_parameters"])
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
+        self.assertNotIn("vision_ready", captured["extra_parameters"])
         self.assertEqual(result.marketing, _coze_marketing())
 
     async def test_qwen_failure_does_not_affect_images(self) -> None:
         qwen_provider = _FailingQwenMarketingProvider(RuntimeError("qwen failed"))
 
-        result = await self._generate_with_qwen_provider(qwen_provider)
+        captured: dict[str, object] = {}
+
+        result = await self._generate_with_qwen_provider(qwen_provider, captured=captured)
 
         self.assertTrue(result.success)
+        self.assertEqual(captured["extra_parameters"]["marketing_mode"], "coze")
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
         self.assertEqual(result.marketing, _coze_marketing())
 
     async def test_qwen_success_keeps_images_from_coze_and_marketing_from_qwen(self) -> None:
         qwen_provider = _FakeQwenMarketingProvider(_qwen_marketing())
 
-        result = await self._generate_with_qwen_provider(qwen_provider)
+        result = await self._generate_with_qwen_provider(
+            qwen_provider,
+            workflow_result=_workflow_result(marketing={}),
+        )
 
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
         self.assertEqual(result.marketing["wechat_copy"], "Qwen朋友圈")
@@ -181,10 +215,21 @@ class CozeProviderMarketingTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, log_stream.getvalue())
         self.assertNotIn("Authorization", log_stream.getvalue())
 
-    async def _generate_with_qwen_provider(self, qwen_provider) -> object:
+    async def _generate_with_qwen_provider(
+        self,
+        qwen_provider,
+        *,
+        workflow_result: dict | None = None,
+        captured: dict[str, object] | None = None,
+    ) -> object:
+        async def fake_run_workflow(front_file_id: str, back_file_id: str, extra_parameters=None):
+            if captured is not None:
+                captured["extra_parameters"] = extra_parameters
+            return workflow_result or _workflow_result()
+
         with (
             patch("backend.ai.providers.coze.upload_file", side_effect=_fake_upload_file),
-            patch("backend.ai.providers.coze.run_workflow", return_value=_workflow_result()),
+            patch("backend.ai.providers.coze.run_workflow", side_effect=fake_run_workflow),
         ):
             provider = CozeProvider(
                 gemini_provider=_FakeGeminiProvider(_valid_analysis()),
@@ -227,12 +272,12 @@ def _valid_analysis() -> FashionAnalysis:
     )
 
 
-def _workflow_result() -> dict:
+def _workflow_result(marketing: dict | None = None) -> dict:
     return {
         "success": True,
         "execute_id": "execute-1",
         "images": ["image-1", "image-2", "image-3", "image-4"],
-        "marketing": _coze_marketing(),
+        "marketing": _coze_marketing() if marketing is None else marketing,
         "usage": {"token_count": 0},
     }
 
@@ -285,11 +330,10 @@ class _FakeQwenMarketingProvider:
         return self.marketing_copy
 
 
-class _BlockingQwenMarketingProvider(_FakeQwenMarketingProvider):
+class _OrderedQwenMarketingProvider(_FakeQwenMarketingProvider):
     def __init__(self, marketing_copy: MarketingCopy, events: list[str]) -> None:
         super().__init__(marketing_copy)
         self.events = events
-        self.allow_finish = asyncio.Event()
         self.started = False
         self.finished = False
 
@@ -297,7 +341,7 @@ class _BlockingQwenMarketingProvider(_FakeQwenMarketingProvider):
         self.call_count += 1
         self.started = True
         self.events.append("qwen_start")
-        await self.allow_finish.wait()
+        await asyncio.sleep(0)
         self.finished = True
         self.events.append("qwen_finish")
         return self.marketing_copy

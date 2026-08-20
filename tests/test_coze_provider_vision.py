@@ -28,7 +28,7 @@ class CozeProviderVisionTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(gemini_provider.call_count, 0)
-        self.assertIsNone(captured["extra_parameters"])
+        self.assertEqual(captured["extra_parameters"], {"marketing_mode": "coze"})
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
 
     async def test_vision_provider_gemini_success_sends_mapped_string_parameters(self) -> None:
@@ -62,6 +62,7 @@ class CozeProviderVisionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extra_parameters["proportion_obs"], "比例均衡。")
         self.assertEqual(extra_parameters["product_type"], "衬衫")
         self.assertEqual(extra_parameters["style_tags"], "简约、通勤")
+        self.assertEqual(extra_parameters["marketing_mode"], "coze")
 
     async def test_vision_provider_gemini_failure_falls_back_to_coze_without_vision_parameters(self) -> None:
         gemini_provider = _FailingGeminiProvider()
@@ -79,7 +80,7 @@ class CozeProviderVisionTest(unittest.IsolatedAsyncioTestCase):
             result = await provider.generate_product_assets(_generation_request())
 
         self.assertEqual(gemini_provider.call_count, 1)
-        self.assertIsNone(captured["extra_parameters"])
+        self.assertEqual(captured["extra_parameters"], {"marketing_mode": "coze"})
         self.assertTrue(result.success)
         self.assertEqual(result.images, ["image-1", "image-2", "image-3", "image-4"])
 

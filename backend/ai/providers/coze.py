@@ -1,7 +1,5 @@
-import asyncio
 import logging
 import time
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,7 +49,11 @@ class CozeProvider:
 
     async def generate_product_assets(self, request: GenerationRequest) -> GenerationResult:
         vision_context = await self._build_vision_workflow_context(request)
-        marketing_context = self._start_marketing_task(vision_context.fashion_analysis)
+        marketing_context = await self._build_marketing_workflow_context(vision_context.fashion_analysis)
+        workflow_parameters = _with_marketing_mode(
+            vision_context.extra_parameters,
+            marketing_context.coze_marketing_mode,
+        )
 
         front_file_id = await upload_file(
             _to_coze_uploaded_file(request.front_image),
@@ -63,12 +65,8 @@ class CozeProvider:
             else front_file_id
         )
 
-        try:
-            result = await run_workflow(front_file_id, back_file_id, vision_context.extra_parameters)
-        except Exception:
-            await _cancel_marketing_task(marketing_context)
-            raise
-        return await _to_generation_result(result, marketing_context)
+        result = await run_workflow(front_file_id, back_file_id, workflow_parameters)
+        return _to_generation_result(result, marketing_context)
 
     async def _build_vision_workflow_context(self, request: GenerationRequest) -> "VisionWorkflowContext":
         vision_provider = self._vision_provider_name or get_vision_provider_name()
@@ -143,28 +141,41 @@ class CozeProvider:
             fashion_analysis=fashion_analysis,
         )
 
-    def _start_marketing_task(self, fashion_analysis: FashionAnalysis | None) -> "MarketingTaskContext | None":
+    async def _build_marketing_workflow_context(
+        self,
+        fashion_analysis: FashionAnalysis | None,
+    ) -> "MarketingWorkflowContext":
         marketing_provider = self._marketing_provider_name or get_marketing_provider_name()
         if marketing_provider != "qwen":
             logger.info(
                 "Marketing provider selected: marketing_provider=%s qwen_marketing_started=%s "
-                "marketing_fallback_used=%s",
+                "coze_marketing_mode=%s marketing_fallback_used=%s",
                 marketing_provider,
                 False,
+                "coze",
                 False,
             )
-            return None
+            return MarketingWorkflowContext(coze_marketing_mode="coze")
 
         if fashion_analysis is None:
             logger.info(
                 "Qwen marketing skipped: marketing_provider=%s qwen_marketing_started=%s "
-                "marketing_fallback_used=%s marketing_error_type=%s",
+                "qwen_marketing_success=%s coze_marketing_mode=%s marketing_fallback_used=%s "
+                "marketing_error_type=%s",
                 marketing_provider,
                 False,
+                False,
+                "coze",
                 True,
                 "MissingFashionAnalysis",
             )
-            return None
+            return MarketingWorkflowContext(
+                coze_marketing_mode="coze",
+                qwen_started=False,
+                qwen_success=False,
+                fallback_used=True,
+                error_type="MissingFashionAnalysis",
+            )
 
         provider = self._qwen_marketing_provider or QwenMarketingProvider()
         logger.info(
@@ -172,10 +183,51 @@ class CozeProvider:
             marketing_provider,
             True,
         )
-        return MarketingTaskContext(
-            provider=provider,
-            task=asyncio.create_task(provider.generate_copy(fashion_analysis)),
-            started_at=time.perf_counter(),
+        started_at = time.perf_counter()
+        try:
+            qwen_marketing = await provider.generate_copy(fashion_analysis)
+        except Exception as exc:
+            qwen_elapsed = _qwen_elapsed_seconds(provider, started_at)
+            logger.warning(
+                "Qwen marketing failed: marketing_provider=%s qwen_marketing_started=%s "
+                "qwen_marketing_success=%s qwen_marketing_elapsed=%.3f "
+                "coze_marketing_mode=%s marketing_fallback_used=%s marketing_error_type=%s",
+                "qwen",
+                True,
+                False,
+                qwen_elapsed,
+                "coze",
+                True,
+                type(exc).__name__,
+            )
+            return MarketingWorkflowContext(
+                coze_marketing_mode="coze",
+                qwen_started=True,
+                qwen_success=False,
+                qwen_elapsed=qwen_elapsed,
+                fallback_used=True,
+                error_type=type(exc).__name__,
+            )
+
+        qwen_elapsed = _qwen_elapsed_seconds(provider, started_at)
+        logger.info(
+            "Qwen marketing succeeded: marketing_provider=%s qwen_marketing_started=%s "
+            "qwen_marketing_success=%s qwen_marketing_elapsed=%.3f "
+            "coze_marketing_mode=%s marketing_fallback_used=%s",
+            "qwen",
+            True,
+            True,
+            qwen_elapsed,
+            "qwen",
+            False,
+        )
+        return MarketingWorkflowContext(
+            coze_marketing_mode="qwen",
+            qwen_marketing=qwen_marketing,
+            qwen_started=True,
+            qwen_success=True,
+            qwen_elapsed=qwen_elapsed,
+            fallback_used=False,
         )
 
 
@@ -186,10 +238,14 @@ class VisionWorkflowContext:
 
 
 @dataclass(frozen=True)
-class MarketingTaskContext:
-    provider: QwenMarketingProvider
-    task: asyncio.Task[MarketingCopy]
-    started_at: float
+class MarketingWorkflowContext:
+    coze_marketing_mode: str
+    qwen_marketing: MarketingCopy | None = None
+    qwen_started: bool = False
+    qwen_success: bool = False
+    qwen_elapsed: float = 0.0
+    fallback_used: bool = False
+    error_type: str = ""
 
 
 def _to_coze_uploaded_file(image: GenerationImageInput) -> UploadedFileData:
@@ -200,67 +256,29 @@ def _to_coze_uploaded_file(image: GenerationImageInput) -> UploadedFileData:
     )
 
 
-async def _to_generation_result(
+def _to_generation_result(
     result: dict[str, Any],
-    marketing_context: MarketingTaskContext | None = None,
+    marketing_context: MarketingWorkflowContext,
 ) -> GenerationResult:
     usage = result.get("usage")
     marketing = result.get("marketing")
     images = result.get("images")
     final_marketing = dict(marketing) if isinstance(marketing, dict) else {}
     marketing_metadata: dict[str, Any] = {
-        "marketing_provider": "coze",
-        "marketing_fallback_used": False,
+        "marketing_provider": "qwen" if marketing_context.qwen_success else "coze",
+        "marketing_fallback_used": marketing_context.fallback_used,
+        "qwen_marketing_started": marketing_context.qwen_started,
+        "qwen_marketing_success": marketing_context.qwen_success,
+        "qwen_marketing_elapsed": marketing_context.qwen_elapsed,
+        "coze_marketing_mode": marketing_context.coze_marketing_mode,
     }
 
-    if marketing_context is not None:
-        qwen_elapsed = 0.0
-        try:
-            qwen_marketing = await marketing_context.task
-        except Exception as exc:
-            qwen_elapsed = _qwen_elapsed_seconds(marketing_context)
-            marketing_metadata.update(
-                {
-                    "marketing_provider": "coze",
-                    "marketing_fallback_used": True,
-                    "marketing_error_type": type(exc).__name__,
-                    "qwen_marketing_elapsed": qwen_elapsed,
-                    "qwen_marketing_schema_valid": False,
-                }
-            )
-            logger.warning(
-                "Qwen marketing fallback used: marketing_provider=%s qwen_marketing_success=%s "
-                "qwen_marketing_elapsed=%.3f qwen_marketing_schema_valid=%s "
-                "marketing_fallback_used=%s marketing_error_type=%s",
-                "qwen",
-                False,
-                qwen_elapsed,
-                False,
-                True,
-                type(exc).__name__,
-            )
-        else:
-            qwen_elapsed = _qwen_elapsed_seconds(marketing_context)
-            final_marketing = qwen_marketing.to_dict()
-            marketing_metadata.update(
-                {
-                    "marketing_provider": "qwen",
-                    "marketing_fallback_used": False,
-                    "marketing_error_type": "",
-                    "qwen_marketing_elapsed": qwen_elapsed,
-                    "qwen_marketing_schema_valid": True,
-                }
-            )
-            logger.info(
-                "Qwen marketing succeeded: marketing_provider=%s qwen_marketing_success=%s "
-                "qwen_marketing_elapsed=%.3f qwen_marketing_schema_valid=%s "
-                "marketing_fallback_used=%s",
-                "qwen",
-                True,
-                qwen_elapsed,
-                True,
-                False,
-            )
+    if marketing_context.error_type:
+        marketing_metadata["marketing_error_type"] = marketing_context.error_type
+    if marketing_context.qwen_started:
+        marketing_metadata["qwen_marketing_schema_valid"] = marketing_context.qwen_success
+    if marketing_context.qwen_marketing is not None:
+        final_marketing = marketing_context.qwen_marketing.to_dict()
 
     return GenerationResult(
         success=result.get("success") is True,
@@ -278,14 +296,6 @@ async def _to_generation_result(
     )
 
 
-async def _cancel_marketing_task(marketing_context: MarketingTaskContext | None) -> None:
-    if marketing_context is None or marketing_context.task.done():
-        return
-    marketing_context.task.cancel()
-    with suppress(asyncio.CancelledError):
-        await marketing_context.task
-
-
 def _to_coze_vision_parameters(fashion_analysis: FashionAnalysis) -> dict[str, str]:
     payload = fashion_analysis.to_dict()
     parameters = {
@@ -294,6 +304,12 @@ def _to_coze_vision_parameters(fashion_analysis: FashionAnalysis) -> dict[str, s
     }
     parameters["vision_ready"] = "1"
     parameters["style_tags"] = _style_tags_to_coze_string(fashion_analysis.style_tags)
+    return parameters
+
+
+def _with_marketing_mode(extra_parameters: dict[str, str] | None, marketing_mode: str) -> dict[str, str]:
+    parameters = dict(extra_parameters) if extra_parameters else {}
+    parameters["marketing_mode"] = marketing_mode
     return parameters
 
 
@@ -321,8 +337,8 @@ def _gemini_elapsed_seconds(provider: GeminiVisionProvider, started_at: float) -
     return time.perf_counter() - started_at
 
 
-def _qwen_elapsed_seconds(marketing_context: MarketingTaskContext) -> float:
-    diagnostics = getattr(marketing_context.provider, "last_diagnostics", None)
+def _qwen_elapsed_seconds(provider: QwenMarketingProvider, started_at: float) -> float:
+    diagnostics = getattr(provider, "last_diagnostics", None)
     if diagnostics is not None:
         return diagnostics.elapsed_seconds
-    return time.perf_counter() - marketing_context.started_at
+    return time.perf_counter() - started_at
