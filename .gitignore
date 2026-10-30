@@ -185,3 +185,10 @@ data/app.db
 
 # Runtime generated images
 storage/
+test_results/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env.*
+.railway/

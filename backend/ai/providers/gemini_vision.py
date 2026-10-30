@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -89,6 +90,54 @@ class GeminiVisionProvider:
     last_diagnostics: GeminiVisionCallDiagnostics | None = field(default=None, init=False)
 
     async def analyze_product(
+        self,
+        front_image: GenerationImageInput,
+        back_image: GenerationImageInput | None = None,
+    ) -> FashionAnalysis:
+        try:
+            return await self._analyze_product(front_image, back_image)
+        except Exception as exc:
+            diagnostics = self._safe_failure_diagnostics(exc)
+            exc.safe_diagnostics = diagnostics
+            logger.warning('Gemini failure diagnostics: %s', json.dumps(diagnostics, ensure_ascii=False))
+            raise
+
+    def _safe_failure_diagnostics(self, exc: Exception) -> dict[str, Any]:
+        chain, codes, seen = [], [], set()
+        current = exc
+        while current is not None and id(current) not in seen and len(chain) < 12:
+            seen.add(id(current))
+            chain.append(type(current).__name__)
+            for name in ('errno', 'winerror'):
+                value = getattr(current, name, None)
+                if type(value) is int:
+                    codes.append({'layer': len(chain) - 1, 'kind': name, 'value': value})
+            current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+        status = getattr(exc, 'http_status', None)
+        status = status if type(status) is int and 100 <= status <= 599 else None
+        model = self.model if self.model is not None else get_gemini_vision_model_name()
+        key = self.api_key if self.api_key is not None else get_gemini_api_key()
+        model = model.strip()
+        if not re.fullmatch(r'gemini-[A-Za-z0-9._-]{1,120}', model) or (key and key in model):
+            model = '[redacted nonstandard model identifier]'
+        injected = self.http_client is not None
+        return {
+            'error_type': getattr(exc, 'error_type', type(exc).__name__),
+            'exception_chain_types': chain,
+            'system_error_codes': codes,
+            'http_status': status,
+            'failure_stage': 'http_response' if status is not None else (
+                'transport' if isinstance(exc, GeminiVisionRequestError) else 'validation_or_response'),
+            'model': model,
+            'configured_timeout_seconds': self._timeout_seconds(),
+            'effective_timeout_seconds': None if injected else self._timeout_seconds(),
+            'gemini_http_proxy_configured': bool(self._http_proxy()),
+            'proxy_used': None if injected else bool(self._http_proxy()),
+            'trust_env': None if injected else False,
+            'client_mode': 'injected' if injected else 'provider_owned',
+        }
+
+    async def _analyze_product(
         self,
         front_image: GenerationImageInput,
         back_image: GenerationImageInput | None = None,

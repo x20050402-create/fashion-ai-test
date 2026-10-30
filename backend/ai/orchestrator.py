@@ -8,6 +8,9 @@ def create_generation_provider() -> GenerationProvider:
     provider_name = get_generation_provider_name()
     if provider_name == "coze":
         return CozeProvider()
+    if provider_name in {"seedream_test", "seedream"}:
+        from .providers.direct_generation import DirectGenerationProvider
+        return DirectGenerationProvider()
     raise ValueError(f"Unsupported AI generation provider: {provider_name}")
 
 

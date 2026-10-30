@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 from .ai.orchestrator import AIOrchestrator
 from .ai.schemas import GenerationImageInput, GenerationRequest
+from .ai.prompts.product_first import InvalidBackImageError
 from .auth import (
     clear_login_cookie,
     get_current_user_optional,
@@ -71,6 +72,8 @@ from .database import (
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -788,6 +791,8 @@ async def generate(
         result["remaining_credits"] = updated_user.remaining_credits
         result["generation_id"] = generation_record.generation_id
         return result
+    except InvalidBackImageError as exc:
+        raise HTTPException(status_code=400, detail="商品背面图片无效，请重新上传有效的 JPG、PNG 或 WEBP 图片。") from exc
     except CozeUploadError as exc:
         logger.warning("Image upload failed: %s", exc)
         raise HTTPException(status_code=502, detail="图片上传失败，请稍后重试。") from exc
@@ -1003,6 +1008,8 @@ async def _generate_product_assets(
 
 
 def _generation_task_error_message(exc: Exception) -> str:
+    if isinstance(exc, InvalidBackImageError):
+        return "商品背面图片无效，请重新上传有效的 JPG、PNG 或 WEBP 图片。"
     if isinstance(exc, HTTPException):
         detail = exc.detail
         return str(detail) if detail else "生成失败，请稍后重试。"
@@ -1810,7 +1817,10 @@ async def _get_with_trusted_redirects(client: httpx.AsyncClient, url: str) -> ht
     current_url = url
     for _ in range(IMAGE_PROXY_MAX_REDIRECTS + 1):
         _validate_image_proxy_url(current_url)
-        response = await client.get(current_url, headers=IMAGE_PROXY_HEADERS)
+        try:
+            response = await client.get(current_url, headers=IMAGE_PROXY_HEADERS)
+        except httpx.HTTPError as exc:
+            raise ImageProxyError(f"Image download transport failed ({type(exc).__name__}).") from None
         if not response.is_redirect:
             return response
 
@@ -1847,6 +1857,11 @@ def _validate_image_proxy_url(value: str) -> None:
         raise ImageProxyError("Image URL port is not allowed.", status.HTTP_400_BAD_REQUEST)
 
     hostname = parsed.hostname.lower()
+    # Direct test mode may explicitly allow exact Ark result hosts. No wildcard bypass.
+    if os.getenv('AI_GENERATION_PROVIDER', '').strip().lower() in {'seedream_test', 'seedream'}:
+        direct_hosts = {h.strip().lower() for h in os.getenv('SEEDREAM_IMAGE_HOSTS', '').split(',') if h.strip()}
+        if hostname in direct_hosts:
+            return
     if hostname in IMAGE_PROXY_SOURCE_HOSTS or _is_byteimg_host(hostname):
         return
 
@@ -1921,7 +1936,7 @@ def _safe_url_for_log(value: str) -> str:
         return "<invalid-url>"
     if not parsed.hostname:
         return "<invalid-url>"
-    return f"{parsed.scheme}://{parsed.hostname}{parsed.path}"
+    return f"{parsed.scheme}://{parsed.hostname}/[redacted]"
 
 
 def _beijing_input_to_utc_text(value: str) -> str:

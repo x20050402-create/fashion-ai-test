@@ -42,6 +42,8 @@ class GenerationImageInput:
 class GenerationRequest:
     front_image: GenerationImageInput
     back_image: GenerationImageInput | None = None
+    # Optional confirmed product facts/locks for the isolated direct provider.
+    planning_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
