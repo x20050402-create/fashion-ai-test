@@ -2,6 +2,9 @@ import random
 
 from .repositories import ModelRepository, PoseRepository
 from .schemas import ModelPoseCatalogError, ModelProfile, PoseProfile
+from ..schemas import BrandModeError
+
+BAIXIAOT_MODEL_IDS = frozenset({'M001', 'M004', 'M005', 'M006', 'M007'})
 
 
 class ModelSelector:
@@ -18,6 +21,13 @@ class ModelSelector:
         if not models:
             raise ModelPoseCatalogError("Model catalog is empty.")
         return self.rng.choice(models)
+
+    def select_baixiaot(self) -> ModelProfile:
+        models = self.repository.get_all_models()
+        missing = BAIXIAOT_MODEL_IDS - {m.model_id for m in models}
+        if missing:
+            raise BrandModeError('品牌模特配置缺失：' + ', '.join(sorted(missing)))
+        return self.rng.choice([m for m in models if m.model_id in BAIXIAOT_MODEL_IDS])
 
 
 class PoseSelector:

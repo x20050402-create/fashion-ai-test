@@ -550,3 +550,16 @@ input[type="file"] {
     grid-template-columns: 1fr;
   }
 }
+.brand-mode-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.brand-mode-control:has(input:checked) { background: #e0f2fe; border-color: #0284c7; }
+.brand-mode-control:has(input:disabled) { opacity: .65; cursor: wait; }
+#brand-mode { width: 18px; height: 18px; accent-color: #0284c7; }
+#brand-mode-state { margin-left: auto; font-size: .9em; }

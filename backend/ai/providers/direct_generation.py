@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 from dataclasses import asdict
 from ..schemas import GenerationResult
+from ..brand_image import load_brand_logo
 from ..model_pose import ModelSelector, PoseSelector
 from ..footwear import select_footwear
 from .gemini_vision import GeminiVisionProvider
@@ -17,6 +18,10 @@ import json
 import os
 
 logger = logging.getLogger(__name__)
+
+
+class DirectGenerationDisabledError(ValueError):
+    """Real direct calls are disabled by the environment safety switch."""
 
 
 class PartialGenerationError(RuntimeError):
@@ -48,7 +53,7 @@ class FourImageOrchestrator:
     async def _generate(self, plan, model, request, pose_prompt, prepared, audit):
         parse_plan(json.dumps(plan))
         validate_prompt(plan['image_1_prompt'])
-        prompts, files = prepared if prepared is not None else build_followup_prompts(request.back_image, pose_prompt)
+        prompts, files = prepared if prepared is not None else build_followup_prompts(request.back_image, pose_prompt, brand_mode=request.brand_mode)
         if not all((model.reference_frontimage, model.reference_back_image, model.reference_45_image)):
             raise ValueError('All three model reference angles are required')
 
@@ -63,7 +68,8 @@ class FourImageOrchestrator:
             audit['images'][index] = entry
             started = time.perf_counter()
             try:
-                result = await self.image_provider.generate_image(prompt, references)
+                options = {'size': '1728x2304', 'watermark': False} if index == 4 and request.brand_mode == 'baixiaot' else {}
+                result = await self.image_provider.generate_image(prompt, references, **options)
                 entry['success'] = True
                 return result
             except Exception as exc:
@@ -115,7 +121,7 @@ class DirectGenerationProvider:
         production = os.getenv('APP_ENV', '').strip().lower() == 'production'
         switch = 'DIRECT_PRODUCTION_ENABLED' if production else 'DIRECT_TEST_ALLOW_PAID_API'
         if not self.injected_clients and os.getenv(switch, '') != '1':
-            raise ValueError('Direct API access is disabled')
+            raise DirectGenerationDisabledError('Direct API access is disabled')
         started = time.perf_counter()
         audit = {'run_id': uuid4().hex, 'success': False, 'stages': {}}
         try:
@@ -141,11 +147,21 @@ class DirectGenerationProvider:
                 logger.info('Direct stage: run_id=%s stage=%s success=%s elapsed_seconds=%.3f',
                             audit['run_id'], stage, entry['success'], entry['elapsed_seconds'])
 
+        # Preflight brand assets before any paid call.
+        if request.brand_mode == "baixiaot":
+            load_brand_logo()
         # Preflight all TXT files and the uploaded back photo before any paid call.
         pose = self.pose_selector.select_random()
         pose_prompt = getattr(pose, 'pose_prompt', None)
-        prepared = build_followup_prompts(request.back_image, pose_prompt)
-        model = self.model_selector.select_random()
+        prepared = build_followup_prompts(request.back_image, pose_prompt, brand_mode=request.brand_mode)
+        model = (self.model_selector.select_baixiaot() if request.brand_mode == 'baixiaot'
+                 else self.model_selector.select_random())
+        if request.brand_mode == 'baixiaot':
+            # Only disambiguate identity in this request's in-memory image-3 text.
+            prompts, files = prepared
+            prompts[3] = prompts[3].replace('M001', model.model_id)
+        audit['brand_mode'] = request.brand_mode
+        audit['selected_model_id'] = model.model_id
         if not all((model.reference_frontimage, model.reference_back_image, model.reference_45_image)):
             raise ValueError('All three model reference angles are required')
         analysis = await timed('gemini_analysis', self.vision.analyze_product(request.front_image, request.back_image))
@@ -168,5 +184,5 @@ class DirectGenerationProvider:
         if isinstance(marketing, BaseException):
             raise PartialGenerationError(images, audit) from None
         return GenerationResult(success=True, images=images, marketing=marketing.to_dict(),
-                                usage={}, provider_metadata={'provider': 'seedream_test', 'plan': plan,
+                                usage={}, provider_metadata={'provider': 'direct', 'plan': plan,
                                                              'diagnostics': audit})

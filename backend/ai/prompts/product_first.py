@@ -41,13 +41,13 @@ def validate_prompt(prompt):
     return prompt
 
 
-def build_followup_prompts(back_image=None, pose_prompt=None):
+def build_followup_prompts(back_image=None, pose_prompt=None, *, brand_mode="normal"):
     """Return exact decoded TXT text, replacing only the declared pose variable."""
     validate_back_image(back_image)
     files = {
         2: 'image2_three_refs.txt' if back_image is not None else 'image2_product_first.txt',
         3: 'image3_product_first.txt',
-        4: 'image4_product_first.txt',
+        4: 'image4_baixiaot_product_first.txt' if brand_mode == 'baixiaot' else 'image4_product_first.txt',
     }
     pose = pose_prompt.strip() if isinstance(pose_prompt, str) and pose_prompt.strip() else DEFAULT_POSE
     prompts = {}

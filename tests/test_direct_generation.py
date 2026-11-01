@@ -17,7 +17,7 @@ from backend.ai.model_pose.schemas import ModelProfile, MODEL_PROFILE_FIELDS, Po
 from backend.ai.prompts.product_first import build_followup_prompts
 
 PLAN = {key: key for key in PLAN_FIELDS}
-MODEL = ModelProfile(**{k: 'https://example.invalid/' + k for k in MODEL_PROFILE_FIELDS})
+MODEL = ModelProfile(**{k: 'M001' if k == 'model_id' else 'https://example.invalid/' + k for k in MODEL_PROFILE_FIELDS})
 buffer = io.BytesIO()
 Image.new('RGB', (20, 20)).save(buffer, format='PNG')
 IMAGE = buffer.getvalue()
@@ -188,13 +188,11 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, 'disabled'):
                 await DirectGenerationProvider().generate_product_assets(REQUEST)
 
-    def test_coze_remains_default(self):
+    def test_direct_is_only_provider(self):
         from backend.ai.orchestrator import create_generation_provider
-        from backend.ai.providers.coze import CozeProvider
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertIsInstance(create_generation_provider(), CozeProvider)
-        with patch.dict(os.environ, {'AI_GENERATION_PROVIDER': 'seedream_test'}):
-            self.assertIsInstance(create_generation_provider(), DirectGenerationProvider)
+        for legacy in ('coze', 'seedream_test', 'unknown'):
+            with patch.dict(os.environ, {'AI_GENERATION_PROVIDER': legacy}):
+                self.assertIsInstance(create_generation_provider(), DirectGenerationProvider)
 
 if __name__ == '__main__':
     unittest.main()

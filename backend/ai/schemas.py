@@ -44,6 +44,15 @@ class GenerationRequest:
     back_image: GenerationImageInput | None = None
     # Optional confirmed product facts/locks for the isolated direct provider.
     planning_context: dict[str, Any] = field(default_factory=dict)
+    brand_mode: str = 'normal'
+
+    def __post_init__(self):
+        if self.brand_mode not in ('normal', 'baixiaot'):
+            raise BrandModeError('不支持的 brand_mode；仅支持 normal 或 baixiaot。')
+
+
+class BrandModeError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,11 @@
 const form = document.querySelector("#generate-form");
 const submitButton = document.querySelector("#submit-button");
+const brandModeInput = document.querySelector("#brand-mode");
+const brandModeState = document.querySelector("#brand-mode-state");
+brandModeInput.checked = false;
+brandModeInput.addEventListener("change", () => {
+  brandModeState.textContent = brandModeInput.checked ? "已开启" : "关闭";
+});
 const statusText = document.querySelector("#status-text");
 const result = document.querySelector("#result");
 const meta = document.querySelector("#meta");
@@ -164,6 +170,7 @@ async function handleSubmit(event) {
   }
 
   const formData = new FormData();
+  formData.append("brand_mode", brandModeInput.checked ? "baixiaot" : "normal");
   formData.append("front_image", frontFile);
   if (backFile) {
     formData.append("back_image", backFile);
@@ -278,6 +285,7 @@ function isAllowedImage(file) {
 }
 
 function setLoading(isLoading) {
+  brandModeInput.disabled = isLoading;
   submitButton.disabled = isLoading;
   submitButton.textContent = isLoading ? "生成中..." : "开始生成";
 }

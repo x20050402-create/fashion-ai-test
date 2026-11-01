@@ -63,12 +63,12 @@ class SeedreamProvider:
         self.model = model or os.getenv('SEEDREAM_MODEL', 'doubao-seedream-5-0-flash-260915')
         self.size = size or os.getenv('SEEDREAM_SIZE', '1728x2304')
 
-    async def generate_image(self, prompt, references):
+    async def generate_image(self, prompt, references, *, size=None, watermark=True):
         key = self.api_key if self.api_key is not None else os.getenv('ARK_API_KEY', '')
         if not key or not references:
             raise ValueError('Seedream credentials/references are missing')
         body = dict(model=self.model, prompt=prompt, image=list(references),
-                    size=self.size, response_format='url', stream=False, watermark=True)
+                    size=size or self.size, response_format='url', stream=False, watermark=watermark)
         response = None
         try:
             kwargs = dict(json=body, headers={'Authorization': f'Bearer {key}'})

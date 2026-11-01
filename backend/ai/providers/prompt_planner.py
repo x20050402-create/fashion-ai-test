@@ -1,4 +1,4 @@
-"""Local V2 planner. Reuses Qwen configuration/transport conventions; never Coze."""
+"""Local V2 planner. Reuses Qwen configuration/transport conventions."""
 import json
 from pathlib import Path
 import httpx

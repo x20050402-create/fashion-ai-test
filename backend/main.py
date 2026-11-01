@@ -18,14 +18,16 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from typing import Literal
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from .ai.orchestrator import AIOrchestrator
-from .ai.schemas import GenerationImageInput, GenerationRequest
+from .ai.brand_image import BrandImageError, compose_brand_image
+from .ai.schemas import GenerationImageInput, GenerationRequest, BrandModeError
 from .ai.prompts.product_first import InvalidBackImageError
 from .auth import (
     clear_login_cookie,
@@ -37,11 +39,7 @@ from .auth import (
     validate_auth_settings,
     verify_password,
 )
-from .coze_client import (
-    CozeConfigError,
-    CozeUploadError,
-    CozeWorkflowError,
-)
+from .ai.providers.direct_generation import DirectGenerationDisabledError
 from .image_storage import (
     TOS_PRESIGNED_URL_EXPIRES_SECONDS,
     TosStorageClient,
@@ -654,6 +652,7 @@ async def admin_update_status(
 async def create_generate_task(
     front_image: UploadFile | None = File(None),
     back_image: UploadFile | None = File(None),
+    brand_mode: Literal['normal', 'baixiaot'] = Form('normal'),
     current_user: User = Depends(require_current_user),
 ) -> dict:
     _require_generation_allowed(current_user.id)
@@ -669,7 +668,8 @@ async def create_generate_task(
         "detail": "",
         "result": None,
     }
-    asyncio.create_task(_run_generate_task(task_id, current_user.id, front_data, back_data))
+    GENERATION_TASKS[task_id]['brand_mode'] = brand_mode
+    asyncio.create_task(_run_generate_task(task_id, current_user.id, front_data, back_data, brand_mode))
     return {"success": True, "task_id": task_id, "status": "pending"}
 
 
@@ -757,6 +757,7 @@ async def get_generation_history_detail(
 async def generate(
     front_image: UploadFile | None = File(None),
     back_image: UploadFile | None = File(None),
+    brand_mode: Literal['normal', 'baixiaot'] = Form('normal'),
     current_user: User = Depends(require_current_user),
 ) -> dict:
     _require_generation_allowed(current_user.id)
@@ -766,16 +767,17 @@ async def generate(
 
     try:
         _require_sufficient_disk_space("sync", current_user.id)
-        result = await _generate_product_assets(front_data, back_data)
+        result = await _generate_product_assets(front_data, back_data, brand_mode)
 
         if not _is_complete_generation_success(result):
             logger.warning("Generation result is incomplete; credits were not deducted.")
-            raise CozeWorkflowError("Coze workflow result is incomplete.")
+            raise RuntimeError("Four-image generation result is incomplete.")
 
         saved_image_urls = await _persist_generated_images(
             result["images"][:4],
             user_id=current_user.id,
             task_id="sync",
+            brand_mode=brand_mode,
         )
         result["images"] = saved_image_urls
         for index, image_url in enumerate(saved_image_urls, start=1):
@@ -791,14 +793,14 @@ async def generate(
         result["remaining_credits"] = updated_user.remaining_credits
         result["generation_id"] = generation_record.generation_id
         return result
+    except BrandImageError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except DirectGenerationDisabledError as exc:
+        raise HTTPException(status_code=503, detail="V2 直连调用未启用，请检查直连安全开关。") from exc
+    except BrandModeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except InvalidBackImageError as exc:
         raise HTTPException(status_code=400, detail="商品背面图片无效，请重新上传有效的 JPG、PNG 或 WEBP 图片。") from exc
-    except CozeUploadError as exc:
-        logger.warning("Image upload failed: %s", exc)
-        raise HTTPException(status_code=502, detail="图片上传失败，请稍后重试。") from exc
-    except CozeWorkflowError as exc:
-        logger.warning("Workflow generation failed: %s", exc)
-        raise HTTPException(status_code=502, detail="AI生成失败，请稍后重试。") from exc
     except LowDiskSpaceError as exc:
         logger.warning("Low disk space blocked generation: %s", exc)
         raise HTTPException(status_code=503, detail="生成服务空间不足，请稍后重试。") from exc
@@ -811,9 +813,6 @@ async def generate(
             status_code=504,
             detail="生成时间较长或请求超时，请稍后重试。",
         ) from exc
-    except CozeConfigError as exc:
-        logger.error("Coze configuration is incomplete: %s", exc)
-        raise HTTPException(status_code=500, detail="服务端配置不完整，请检查环境变量。") from exc
     except Exception as exc:
         logger.exception("Unexpected generation error")
         raise HTTPException(status_code=500, detail="生成失败，请稍后重试。") from exc
@@ -940,6 +939,7 @@ async def _run_generate_task(
     user_id: int,
     front_data: GenerationImageInput,
     back_data: GenerationImageInput | None,
+    brand_mode: str = 'normal',
 ) -> None:
     task = GENERATION_TASKS.get(task_id)
     if task is None:
@@ -952,16 +952,17 @@ async def _run_generate_task(
         _require_generation_allowed(user_id)
         _require_sufficient_disk_space(task_id, user_id)
 
-        result = await _generate_product_assets(front_data, back_data)
+        result = await _generate_product_assets(front_data, back_data, brand_mode)
 
         if not _is_complete_generation_success(result):
             logger.warning("Generation task result is incomplete: task_id=%s", task_id)
-            raise CozeWorkflowError("Coze workflow result is incomplete.")
+            raise RuntimeError("Four-image generation result is incomplete.")
 
         saved_image_urls = await _persist_generated_images(
             result["images"][:4],
             user_id=user_id,
             task_id=task_id,
+            brand_mode=brand_mode,
         )
         result["images"] = saved_image_urls
         for index, image_url in enumerate(saved_image_urls, start=1):
@@ -1000,14 +1001,21 @@ async def _run_generate_task(
 async def _generate_product_assets(
     front_data: GenerationImageInput,
     back_data: GenerationImageInput | None,
+    brand_mode: str = 'normal',
 ) -> dict:
     generation_result = await AI_ORCHESTRATOR.generate_product_assets(
-        GenerationRequest(front_image=front_data, back_image=back_data)
+        GenerationRequest(front_image=front_data, back_image=back_data, brand_mode=brand_mode)
     )
     return generation_result.to_api_response()
 
 
 def _generation_task_error_message(exc: Exception) -> str:
+    if isinstance(exc, BrandImageError):
+        return str(exc)
+    if isinstance(exc, DirectGenerationDisabledError):
+        return "V2 直连调用未启用，请检查直连安全开关。"
+    if isinstance(exc, BrandModeError):
+        return str(exc)
     if isinstance(exc, InvalidBackImageError):
         return "商品背面图片无效，请重新上传有效的 JPG、PNG 或 WEBP 图片。"
     if isinstance(exc, HTTPException):
@@ -1019,12 +1027,6 @@ def _generation_task_error_message(exc: Exception) -> str:
         return "图片保存失败，请稍后重试。"
     if isinstance(exc, TimeoutError):
         return "生成时间较长或请求超时，请稍后重试。"
-    if isinstance(exc, CozeUploadError):
-        return "图片上传失败，请稍后重试。"
-    if isinstance(exc, CozeWorkflowError):
-        return "AI生成失败，请稍后重试。"
-    if isinstance(exc, CozeConfigError):
-        return "服务端配置不完整，请检查环境变量。"
     return "生成失败，请稍后重试。"
 
 
@@ -1235,16 +1237,27 @@ def _string_text(value: object) -> str:
     return _json_text(value)
 
 
-async def _persist_generated_images(source_urls: list[str], user_id: int, task_id: str) -> list[str]:
+async def _persist_generated_images(source_urls: list[str], user_id: int, task_id: str, *, brand_mode: str = "normal") -> list[str]:
     if len(source_urls) < 4:
         raise ImagePersistenceError("Expected 4 generated image URLs before persistence.")
 
+    prepared = {}
+    if brand_mode == "baixiaot":
+        # Complete image 4 before any upload/write/history/credit mutation.
+        try:
+            image_bytes, content_type = await _fetch_trusted_image(source_urls[3], "data4")
+            prepared[4] = await asyncio.to_thread(compose_brand_image, image_bytes, content_type)
+        except BrandImageError:
+            raise
+        except Exception:
+            raise BrandImageError("品牌图4下载或合成失败，未保存成功结果。") from None
+    options = {"prepared_images": prepared} if prepared else {}
     if is_tos_storage_enabled():
-        return await _persist_generated_images_to_tos(source_urls, user_id, task_id)
-    return await _persist_generated_images_to_legacy_volume(source_urls, user_id)
+        return await _persist_generated_images_to_tos(source_urls, user_id, task_id, **options)
+    return await _persist_generated_images_to_legacy_volume(source_urls, user_id, **options)
 
 
-async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int, task_id: str) -> list[str]:
+async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int, task_id: str, *, prepared_images=None) -> list[str]:
     generation_id = uuid4().hex
     uploaded_objects: list[tuple[int, str]] = []
     saved_urls: list[str] = []
@@ -1257,7 +1270,10 @@ async def _persist_generated_images_to_tos(source_urls: list[str], user_id: int,
             image_name = f"data{index}"
             try:
                 logger.info("%s resolve started", image_name)
-                image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
+                if prepared_images and index in prepared_images:
+                    image_bytes, content_type = prepared_images[index]
+                else:
+                    image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
             except Exception as exc:
                 logger.warning(
                     "%s download failed: task_id=%s user_id=%s generation_id=%s "
@@ -1526,7 +1542,7 @@ def _upload_single_tos_image(
     )
 
 
-async def _persist_generated_images_to_legacy_volume(source_urls: list[str], user_id: int) -> list[str]:
+async def _persist_generated_images_to_legacy_volume(source_urls: list[str], user_id: int, *, prepared_images=None) -> list[str]:
     user_dir = _generated_images_user_dir(user_id)
     generation_id = uuid4().hex
     saved_paths: list[Path] = []
@@ -1538,7 +1554,10 @@ async def _persist_generated_images_to_legacy_volume(source_urls: list[str], use
             image_name = f"data{index}"
             try:
                 logger.info("%s resolve started", image_name)
-                image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
+                if prepared_images and index in prepared_images:
+                    image_bytes, content_type = prepared_images[index]
+                else:
+                    image_bytes, content_type = await _fetch_trusted_image(source_url, image_name)
             except Exception as exc:
                 logger.warning(
                     "%s download failed: error_type=%s error=%r",
@@ -1787,13 +1806,13 @@ async def _fetch_trusted_image(source_url: str, image_name: str) -> tuple[bytes,
         final_url = _extract_trusted_image_url_from_html(response.text)
         if not final_url:
             raise ImageProxyError(
-                "Coze image link did not return an image or a trusted byteimg.com URL. "
+                "Legacy image link did not return an image or a trusted byteimg.com URL. "
                 f"status_code={response.status_code} "
                 f"content_type={response.headers.get('content-type', '')}"
             )
 
         logger.info(
-            "Image proxy resolved Coze HTML: image=%s source=%s final=%s",
+            "Image proxy resolved legacy HTML: image=%s source=%s final=%s",
             image_name,
             _safe_url_for_log(source_url),
             _safe_url_for_log(final_url),
@@ -1857,11 +1876,10 @@ def _validate_image_proxy_url(value: str) -> None:
         raise ImageProxyError("Image URL port is not allowed.", status.HTTP_400_BAD_REQUEST)
 
     hostname = parsed.hostname.lower()
-    # Direct test mode may explicitly allow exact Ark result hosts. No wildcard bypass.
-    if os.getenv('AI_GENERATION_PROVIDER', '').strip().lower() in {'seedream_test', 'seedream'}:
-        direct_hosts = {h.strip().lower() for h in os.getenv('SEEDREAM_IMAGE_HOSTS', '').split(',') if h.strip()}
-        if hostname in direct_hosts:
-            return
+    # Exact Ark result hosts only. No wildcard bypass.
+    direct_hosts = {h.strip().lower() for h in os.getenv('SEEDREAM_IMAGE_HOSTS', '').split(',') if h.strip()}
+    if hostname in direct_hosts:
+        return
     if hostname in IMAGE_PROXY_SOURCE_HOSTS or _is_byteimg_host(hostname):
         return
 

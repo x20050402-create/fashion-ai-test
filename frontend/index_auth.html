@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>AI 服装电商智能生成助手 V1.1</title>
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v=brand-mode-phase1" />
   </head>
   <body>
     <main class="page-shell">
@@ -63,6 +63,11 @@
               </label>
             </div>
 
+            <label class="brand-mode-control">
+              <input id="brand-mode" type="checkbox" autocomplete="off" />
+              <span>拇指白小T品牌模式</span>
+              <span id="brand-mode-state">关闭</span>
+            </label>
             <button id="submit-button" class="primary-button" type="submit">开始生成</button>
           </form>
 
@@ -93,6 +98,6 @@
       </section>
     </main>
 
-    <script src="/static/app_auth.js?v=20260818-image-render-fix" defer></script>
+    <script src="/static/app_auth.js?v=brand-mode-phase1" defer></script>
   </body>
 </html>

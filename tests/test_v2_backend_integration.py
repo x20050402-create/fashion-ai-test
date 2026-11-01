@@ -104,7 +104,7 @@ class BackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_history_credit_and_failure_contract(self):
         # Never load the project .env, run app startup or open production SQLite.
-        with patch('dotenv.load_dotenv'), patch.dict(os.environ, {'AI_GENERATION_PROVIDER': 'coze'}):
+        with patch('dotenv.load_dotenv'):
             from backend import main
         from backend import database
         class ClosingConnection(sqlite3.Connection):

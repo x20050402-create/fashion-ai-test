@@ -1,25 +1,10 @@
 import os
 
 
-DEFAULT_GENERATION_PROVIDER = "coze"
-DEFAULT_VISION_PROVIDER = "coze"
-DEFAULT_MARKETING_PROVIDER = "coze"
 DEFAULT_GEMINI_VISION_MODEL = "gemini-3.5-flash"
 DEFAULT_GEMINI_VISION_TIMEOUT_SECONDS = 120
 DEFAULT_QWEN_MARKETING_MODEL = "qwen3.7-flash"
 DEFAULT_QWEN_MARKETING_TIMEOUT_SECONDS = 60
-
-
-def get_generation_provider_name() -> str:
-    return os.getenv("AI_GENERATION_PROVIDER", DEFAULT_GENERATION_PROVIDER).strip().lower()
-
-
-def get_vision_provider_name() -> str:
-    return os.getenv("VISION_PROVIDER", DEFAULT_VISION_PROVIDER).strip().lower()
-
-
-def get_marketing_provider_name() -> str:
-    return os.getenv("MARKETING_PROVIDER", DEFAULT_MARKETING_PROVIDER).strip().lower()
 
 
 def get_gemini_api_key() -> str:
