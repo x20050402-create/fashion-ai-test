@@ -72,7 +72,7 @@ class BrandModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls[i].args[1], ['https://example.invalid/anchor', ref])
             original, _ = build_followup_prompts(pose_prompt='自然轻移重心')
             self.assertEqual(calls[2].args[0], original[3].replace('M001', model_id))
-            self.assertEqual(calls[3].args[0], build_followup_prompts(brand_mode="baixiaot")[0][4])
+            self.assertEqual(calls[3].args[0], build_followup_prompts(brand_mode="baixiaot", brand_image4_pose_prompt=result.provider_metadata["diagnostics"]["brand_image4_pose"]["pose_prompt"])[0][4])
             self.assertEqual(p.planner.plan.call_args.args[0]['selected_model_id'], model_id)
             self.assertEqual(result.provider_metadata['diagnostics']['selected_model_id'], model_id)
 

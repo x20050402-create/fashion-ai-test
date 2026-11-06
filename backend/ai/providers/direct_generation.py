@@ -8,6 +8,7 @@ from dataclasses import asdict
 from ..schemas import GenerationResult
 from ..brand_image import load_brand_logo
 from ..model_pose import ModelSelector, PoseSelector
+from ..model_pose.brand_image4_poses import BrandImage4PoseSelector
 from ..footwear import select_footwear
 from .gemini_vision import GeminiVisionProvider
 from .qwen_marketing import QwenMarketingProvider
@@ -108,7 +109,7 @@ class FourImageOrchestrator:
 
 class DirectGenerationProvider:
     def __init__(self, *, vision=None, marketing=None, planner=None, images=None,
-                 model_selector=None, pose_selector=None):
+                 model_selector=None, pose_selector=None, brand_image4_pose_selector=None):
         self.injected_clients = all(x is not None for x in (vision, marketing, planner, images))
         self.vision = vision or GeminiVisionProvider()
         self.marketing = marketing or QwenMarketingProvider()
@@ -116,6 +117,7 @@ class DirectGenerationProvider:
         self.images = FourImageOrchestrator(images or SeedreamProvider())
         self.model_selector = model_selector or ModelSelector()
         self.pose_selector = pose_selector or PoseSelector()
+        self.brand_image4_pose_selector = brand_image4_pose_selector or BrandImage4PoseSelector()
 
     async def generate_product_assets(self, request):
         production = os.getenv('APP_ENV', '').strip().lower() == 'production'
@@ -153,7 +155,15 @@ class DirectGenerationProvider:
         # Preflight all TXT files and the uploaded back photo before any paid call.
         pose = self.pose_selector.select_random()
         pose_prompt = getattr(pose, 'pose_prompt', None)
-        prepared = build_followup_prompts(request.back_image, pose_prompt, brand_mode=request.brand_mode)
+        brand_image4_pose_prompt = None
+        if request.brand_mode == 'baixiaot':
+            # Keep the exact selection in task-local diagnostics for same-task reuse.
+            # No automatic retry is introduced; new requests receive new task contexts.
+            if 'brand_image4_pose' not in audit:
+                audit['brand_image4_pose'] = asdict(self.brand_image4_pose_selector.select_random())
+            brand_image4_pose_prompt = audit['brand_image4_pose']['pose_prompt']
+        prepared = build_followup_prompts(request.back_image, pose_prompt, brand_mode=request.brand_mode,
+                                          brand_image4_pose_prompt=brand_image4_pose_prompt)
         model = (self.model_selector.select_baixiaot() if request.brand_mode == 'baixiaot'
                  else self.model_selector.select_random())
         if request.brand_mode == 'baixiaot':

@@ -41,7 +41,7 @@ def validate_prompt(prompt):
     return prompt
 
 
-def build_followup_prompts(back_image=None, pose_prompt=None, *, brand_mode="normal"):
+def build_followup_prompts(back_image=None, pose_prompt=None, *, brand_mode="normal", brand_image4_pose_prompt=None):
     """Return exact decoded TXT text, replacing only the declared pose variable."""
     validate_back_image(back_image)
     files = {
@@ -57,6 +57,10 @@ def build_followup_prompts(back_image=None, pose_prompt=None, *, brand_mode="nor
         except (OSError, UnicodeError):
             raise ValueError(f'Required prompt file unavailable: {filename}') from None
         if index == 4:
-            text = text.replace('{{pose_prompt}}', pose)
+            if brand_mode == 'baixiaot':
+                validate_prompt(brand_image4_pose_prompt)
+                text = text.replace('{{brand_image4_pose_prompt}}', brand_image4_pose_prompt)
+            else:
+                text = text.replace('{{pose_prompt}}', pose)
         prompts[index] = validate_prompt(text)
     return prompts, files

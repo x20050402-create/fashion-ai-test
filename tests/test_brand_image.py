@@ -33,11 +33,11 @@ def main_module():
 class BrandImageTests(unittest.IsolatedAsyncioTestCase):
     def test_prompt_selection_and_first_three_unchanged(self):
         normal, nf = build_followup_prompts(pose_prompt='TEST_ACTION')
-        brand, bf = build_followup_prompts(pose_prompt='TEST_ACTION', brand_mode='baixiaot')
+        brand, bf = build_followup_prompts(pose_prompt='TEST_ACTION', brand_mode='baixiaot', brand_image4_pose_prompt='品牌独立动作')
         self.assertEqual(normal[2], brand[2])
         self.assertEqual(normal[3], brand[3])
         self.assertEqual(normal[4], (PROMPT_DIR / nf[4]).read_bytes().decode('utf-8-sig').replace('{{pose_prompt}}', 'TEST_ACTION'))
-        self.assertEqual(brand[4], (PROMPT_DIR / bf[4]).read_bytes().decode('utf-8-sig'))
+        self.assertEqual(brand[4], (PROMPT_DIR / bf[4]).read_bytes().decode('utf-8-sig').replace('{{brand_image4_pose_prompt}}', '品牌独立动作'))
         self.assertNotIn('TEST_ACTION', brand[4])
         self.assertNotIn('{{', brand[4])
         self.assertEqual(bf[4], 'image4_baixiaot_product_first.txt')
