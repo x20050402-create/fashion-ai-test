@@ -135,7 +135,7 @@ class QwenMarketingProviderTest(unittest.IsolatedAsyncioTestCase):
         await provider.generate_copy(_valid_analysis())
 
         body = captured["body"]
-        self.assertEqual(body["model"], "qwen3.7-flash")
+        self.assertEqual(body["model"], "qwen4-max")
         self.assertFalse(body["enable_thinking"])
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertIn("JSON", body["messages"][0]["content"])
@@ -191,7 +191,7 @@ class QwenMarketingProviderTest(unittest.IsolatedAsyncioTestCase):
         provider = QwenMarketingProvider(
             api_key="unit-test-token",
             base_url="https://example.test/compatible-mode/v1/chat/completions",
-            model="qwen3.7-flash",
+            model="qwen4-max",
             timeout_seconds=1,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         )
@@ -224,7 +224,7 @@ def _provider_with_transport(transport: httpx.MockTransport) -> QwenMarketingPro
     return QwenMarketingProvider(
         api_key="unit-test-token",
         base_url="https://example.test/compatible-mode/v1",
-        model="qwen3.7-flash",
+        model="qwen4-max",
         timeout_seconds=1,
         http_client=httpx.AsyncClient(transport=transport),
     )

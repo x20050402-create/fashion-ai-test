@@ -56,6 +56,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await FourImagePromptPlanner(qwen).plan(REQUEST.planning_context), PLAN)
         args, kwargs = http.post.call_args
         self.assertEqual(args[0], 'https://example.invalid/v1/chat/completions')
+        self.assertEqual(kwargs['json']['model'], 'qwen4-max')
         self.assertEqual(kwargs['json']['response_format'], {'type': 'json_object'})
         self.assertEqual(kwargs['json']['messages'][0]['content'], V2_PROMPT.read_text(encoding='utf-8'))
         self.assertEqual(json.loads(kwargs['json']['messages'][1]['content']), REQUEST.planning_context)
