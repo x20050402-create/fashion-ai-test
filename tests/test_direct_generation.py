@@ -80,6 +80,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, '^Four-image planning failed$'):
                     await planner.plan({})
         log = '\n'.join(captured.output)
+        self.assertIn('model=qwen4-max', log)
         self.assertIn('failure_stage=http', log)
         self.assertIn('exception_type=HTTPStatusError', log)
         self.assertIn('http_status=403', log)

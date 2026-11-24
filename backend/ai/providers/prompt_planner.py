@@ -67,6 +67,7 @@ class FourImagePromptPlanner:
                              'http' if status is not None and status >= 400 else
                              'response' if response is not None else 'configuration')
             # Never log exception text, response bodies, URLs, prompts, or credentials.
-            logger.warning('Qwen planning failed: failure_stage=%s exception_type=%s http_status=%s vendor_error_code=%s',
+            logger.warning('Qwen planning failed: model=%s failure_stage=%s exception_type=%s http_status=%s vendor_error_code=%s',
+                           safe_identifier(body['model'], secrets=(api_key,)),
                            failure_stage, type(exc).__name__, status, error_code)
             raise ValueError('Four-image planning failed') from None
