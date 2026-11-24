@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from backend.ai.schemas import GenerationRequest, GenerationImageInput, FashionAnalysis, MarketingCopy
-from backend.ai.providers.prompt_planner import FourImagePromptPlanner, PLAN_FIELDS, parse_plan, V2_PROMPT
+from backend.ai.providers.prompt_planner import FourImagePromptPlanner, PLAN_FIELDS, PLAN_RESPONSE_FORMAT, parse_plan, V2_PROMPT
 from backend.ai.providers.qwen_marketing import QwenMarketingProvider
 from backend.ai.providers.seedream import SeedreamProvider, ARK_URL
 from backend.ai.providers.direct_generation import FourImageOrchestrator, DirectGenerationProvider, image_data_url
@@ -59,7 +59,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         args, kwargs = http.post.call_args
         self.assertEqual(args[0], 'https://example.invalid/v1/chat/completions')
         self.assertEqual(kwargs['json']['model'], 'qwen4-max')
-        self.assertEqual(kwargs['json']['response_format'], {'type': 'json_object'})
+        self.assertEqual(kwargs['json']['response_format'], PLAN_RESPONSE_FORMAT)
+        schema = kwargs['json']['response_format']['json_schema']['schema']
+        self.assertEqual(schema['required'], list(PLAN_FIELDS))
+        self.assertFalse(schema['additionalProperties'])
         self.assertEqual(kwargs['json']['messages'][0]['content'], V2_PROMPT.read_text(encoding='utf-8'))
         self.assertEqual(json.loads(kwargs['json']['messages'][1]['content']), REQUEST.planning_context)
 
@@ -67,6 +70,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         http = SimpleNamespace(post=AsyncMock(return_value=Response({'choices': []})))
         with self.assertRaisesRegex(ValueError, 'planning failed'):
             await FourImagePromptPlanner(QwenMarketingProvider(api_key='mock', base_url='https://example.invalid', http_client=http)).plan({})
+
+    async def test_planning_schema_failure_identifies_safe_validation_reason(self):
+        content = json.dumps({'shoot_theme': 'private customer prompt'})
+        http = SimpleNamespace(post=AsyncMock(return_value=Response({'choices': [{'message': {'content': content}}]})))
+        planner = FourImagePromptPlanner(QwenMarketingProvider(api_key='mock', base_url='https://example.invalid', http_client=http))
+        with self.assertLogs('backend.ai.providers.prompt_planner', level=logging.WARNING) as captured:
+            with self.assertRaisesRegex(ValueError, '^Four-image planning failed$'):
+                await planner.plan({})
+        log = '\n'.join(captured.output)
+        self.assertIn('validation_error=Planner must return exactly six fields', log)
+        self.assertNotIn('private customer prompt', log)
 
     async def test_planning_http_failure_logs_only_safe_diagnostics(self):
         secret = 'sk-private-test-token'

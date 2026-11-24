@@ -7,6 +7,19 @@ from .qwen_marketing import QwenMarketingProvider, _chat_completions_url, _reque
 from .seedream import safe_identifier
 
 PLAN_FIELDS = ('shoot_theme', 'background_prompt', 'image_1_prompt', 'image_2_prompt', 'image_3_prompt', 'image_4_prompt')
+PLAN_RESPONSE_FORMAT = {
+    'type': 'json_schema',
+    'json_schema': {
+        'name': 'four_image_plan',
+        'strict': True,
+        'schema': {
+            'type': 'object',
+            'properties': {field: {'type': 'string', 'minLength': 1} for field in PLAN_FIELDS},
+            'required': list(PLAN_FIELDS),
+            'additionalProperties': False,
+        },
+    },
+}
 V2_PROMPT = Path(__file__).resolve().parents[1] / 'prompts' / 'four_image_v2.txt'
 logger = logging.getLogger(__name__)
 
@@ -35,7 +48,7 @@ class FourImagePromptPlanner:
             {'role': 'system', 'content': V2_PROMPT.read_text(encoding='utf-8')},
             {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}],
             'temperature': 0.2, 'enable_thinking': False,
-            'response_format': {'type': 'json_object'}}
+            'response_format': PLAN_RESPONSE_FORMAT}
         response = None
         api_key = None
         try:
@@ -66,8 +79,13 @@ class FourImagePromptPlanner:
                              'transport' if isinstance(exc, httpx.RequestError) else
                              'http' if status is not None and status >= 400 else
                              'response' if response is not None else 'configuration')
+            validation_error = str(exc) if type(exc) is ValueError and str(exc) in (
+                'Duplicate planner JSON field',
+                'Planner must return exactly six fields',
+                'Planner fields must be non-empty strings',
+            ) else None
             # Never log exception text, response bodies, URLs, prompts, or credentials.
-            logger.warning('Qwen planning failed: model=%s failure_stage=%s exception_type=%s http_status=%s vendor_error_code=%s',
+            logger.warning('Qwen planning failed: model=%s failure_stage=%s exception_type=%s http_status=%s vendor_error_code=%s validation_error=%s',
                            safe_identifier(body['model'], secrets=(api_key,)),
-                           failure_stage, type(exc).__name__, status, error_code)
+                           failure_stage, type(exc).__name__, status, error_code, validation_error)
             raise ValueError('Four-image planning failed') from None
