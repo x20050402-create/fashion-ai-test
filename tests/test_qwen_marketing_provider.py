@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx
 
 from backend.ai.providers.qwen_marketing import (
+    MARKETING_RESPONSE_FORMAT,
     MarketingCopyParseError,
     QwenMarketingConfigError,
     QwenMarketingProvider,
@@ -122,7 +123,7 @@ class QwenMarketingProviderTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(context.exception.error_type, "MissingDashScopeBaseUrl")
 
-    async def test_request_body_uses_qwen_json_mode_and_no_thinking(self) -> None:
+    async def test_request_body_uses_strict_marketing_schema_and_no_thinking(self) -> None:
         captured: dict[str, object] = {}
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -137,7 +138,12 @@ class QwenMarketingProviderTest(unittest.IsolatedAsyncioTestCase):
         body = captured["body"]
         self.assertEqual(body["model"], "qwen4-max")
         self.assertFalse(body["enable_thinking"])
-        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertEqual(body["response_format"], MARKETING_RESPONSE_FORMAT)
+        schema = body["response_format"]["json_schema"]["schema"]
+        self.assertEqual(schema["required"], ["xiaohongshu_titles", "xiaohongshu_content", "wechat_copy"])
+        self.assertEqual(schema["properties"]["xiaohongshu_titles"]["minItems"], 3)
+        self.assertEqual(schema["properties"]["xiaohongshu_titles"]["maxItems"], 3)
+        self.assertFalse(schema["additionalProperties"])
         self.assertIn("JSON", body["messages"][0]["content"])
         self.assertIn("FashionAnalysis JSON", body["messages"][1]["content"])
         self.assertIn("silhouette_observation", body["messages"][1]["content"])
@@ -165,6 +171,21 @@ class QwenMarketingProviderTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("unit-test-token", log_stream.getvalue())
         self.assertNotIn("unit-test-token", captured["url"])
+
+    async def test_schema_failure_logs_only_safe_diagnostics(self) -> None:
+        payload = _valid_marketing_payload()
+        payload["wechat_copy"] = "private customer text"
+        payload.pop("xiaohongshu_content")
+        provider = _provider_with_response(_qwen_response(payload))
+        with self.assertLogs("backend.ai.providers.qwen_marketing", level=logging.WARNING) as captured:
+            with self.assertRaises(MarketingCopySchemaError):
+                await provider.generate_copy(_valid_analysis())
+        log = "\n".join(captured.output)
+        self.assertIn("http_status=200", log)
+        self.assertIn("json_parse_success=True", log)
+        self.assertIn("'xiaohongshu_content': False", log)
+        self.assertNotIn("private customer text", log)
+        self.assertNotIn("unit-test-token", log)
 
     def test_http_client_kwargs_ignore_system_proxy(self) -> None:
         with patch.dict(

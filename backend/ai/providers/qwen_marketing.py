@@ -18,10 +18,31 @@ from ..schemas import (
     MarketingCopy,
     MarketingCopySchemaError,
 )
+from .seedream import safe_identifier
 
 
 QWEN_CHAT_COMPLETIONS_PATH = "/chat/completions"
 QWEN_REQUEST_HEADERS = {"Content-Type": "application/json"}
+MARKETING_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "marketing_copy",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "xiaohongshu_titles": {
+                    "type": "array", "items": {"type": "string", "minLength": 1},
+                    "minItems": 3, "maxItems": 3,
+                },
+                "xiaohongshu_content": {"type": "string", "minLength": 1},
+                "wechat_copy": {"type": "string", "minLength": 1},
+            },
+            "required": list(MARKETING_COPY_FIELDS),
+            "additionalProperties": False,
+        },
+    },
+}
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +321,7 @@ class QwenMarketingProvider:
             ],
             "temperature": 0.7,
             "enable_thinking": False,
-            "response_format": {"type": "json_object"},
+            "response_format": MARKETING_RESPONSE_FORMAT,
         }
 
     def _set_diagnostics(
@@ -324,6 +345,17 @@ class QwenMarketingProvider:
             model=self._model(),
             usage=usage,
         )
+        if not schema_valid:
+            diagnostics = self.last_diagnostics
+            # Field names are fixed by MarketingCopy; never log the response body or raw error.
+            logger.warning(
+                "Qwen marketing failed: model=%s error_type=%s http_status=%s json_parse_success=%s fields_present=%s",
+                safe_identifier(diagnostics.model),
+                safe_identifier(diagnostics.raw_error_type),
+                diagnostics.http_status,
+                diagnostics.json_parse_success,
+                diagnostics.fields_present,
+            )
 
 
 def _request_headers(api_key: str) -> dict[str, str]:
