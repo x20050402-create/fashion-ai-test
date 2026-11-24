@@ -1,11 +1,14 @@
 """Local V2 planner. Reuses Qwen configuration/transport conventions."""
 import json
+import logging
 from pathlib import Path
 import httpx
 from .qwen_marketing import QwenMarketingProvider, _chat_completions_url, _request_headers, _extract_response_content
+from .seedream import safe_identifier
 
 PLAN_FIELDS = ('shoot_theme', 'background_prompt', 'image_1_prompt', 'image_2_prompt', 'image_3_prompt', 'image_4_prompt')
 V2_PROMPT = Path(__file__).resolve().parents[1] / 'prompts' / 'four_image_v2.txt'
+logger = logging.getLogger(__name__)
 
 def parse_plan(content: str) -> dict[str, str]:
     def unique_object(pairs):
@@ -33,8 +36,11 @@ class FourImagePromptPlanner:
             {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}],
             'temperature': 0.2, 'enable_thinking': False,
             'response_format': {'type': 'json_object'}}
+        response = None
+        api_key = None
         try:
-            kwargs = dict(headers=_request_headers(client._api_key()), json=body)
+            api_key = client._api_key()
+            kwargs = dict(headers=_request_headers(api_key), json=body)
             url = _chat_completions_url(client._base_url())
             if client.http_client is not None:
                 response = await client.http_client.post(url, **kwargs)
@@ -43,6 +49,24 @@ class FourImagePromptPlanner:
                     response = await http.post(url, **kwargs)
             response.raise_for_status()
             return parse_plan(_extract_response_content(response.json()))
-        except Exception:
-            # Do not propagate response bodies, signed URLs or authorization headers.
+        except Exception as exc:
+            status = response.status_code if response is not None else None
+            error_code = None
+            if response is not None and status >= 400:
+                try:
+                    payload = response.json()
+                    if isinstance(payload, dict):
+                        error = payload.get('error')
+                        error = error if isinstance(error, dict) else payload
+                        error_code = safe_identifier(error.get('code'), secrets=(api_key,))
+                except Exception:
+                    # Diagnostic parsing must never replace the original failure.
+                    pass
+            failure_stage = ('timeout' if isinstance(exc, httpx.TimeoutException) else
+                             'transport' if isinstance(exc, httpx.RequestError) else
+                             'http' if status is not None and status >= 400 else
+                             'response' if response is not None else 'configuration')
+            # Never log exception text, response bodies, URLs, prompts, or credentials.
+            logger.warning('Qwen planning failed: failure_stage=%s exception_type=%s http_status=%s vendor_error_code=%s',
+                           failure_stage, type(exc).__name__, status, error_code)
             raise ValueError('Four-image planning failed') from None

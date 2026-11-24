@@ -1,6 +1,8 @@
 import asyncio
 import json
 import io
+import logging
+import httpx
 from PIL import Image
 import os
 import socket
@@ -65,6 +67,25 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         http = SimpleNamespace(post=AsyncMock(return_value=Response({'choices': []})))
         with self.assertRaisesRegex(ValueError, 'planning failed'):
             await FourImagePromptPlanner(QwenMarketingProvider(api_key='mock', base_url='https://example.invalid', http_client=http)).plan({})
+
+    async def test_planning_http_failure_logs_only_safe_diagnostics(self):
+        secret = 'sk-private-test-token'
+        async def handler(request):
+            return httpx.Response(403, json={'error': {'code': 'AccessDenied',
+                'message': f'Authorization: Bearer {secret}; private customer prompt'}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            planner = FourImagePromptPlanner(QwenMarketingProvider(
+                api_key=secret, base_url='https://example.invalid/v1', http_client=http))
+            with self.assertLogs('backend.ai.providers.prompt_planner', level=logging.WARNING) as captured:
+                with self.assertRaisesRegex(ValueError, '^Four-image planning failed$'):
+                    await planner.plan({})
+        log = '\n'.join(captured.output)
+        self.assertIn('failure_stage=http', log)
+        self.assertIn('exception_type=HTTPStatusError', log)
+        self.assertIn('http_status=403', log)
+        self.assertIn('vendor_error_code=AccessDenied', log)
+        self.assertNotIn(secret, log)
+        self.assertNotIn('private customer prompt', log)
 
     async def test_seedream_contract(self):
         http = SimpleNamespace(post=AsyncMock(return_value=Response({'data': [{'url': 'https://example.invalid/image'}]})))
