@@ -3,7 +3,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -211,6 +211,70 @@ def get_generation_for_user(generation_id: str, user_id: int) -> GenerationRecor
             (generation_id, user_id),
         ).fetchone()
     return row_to_generation(row)
+
+
+class GenerationDeleteConflict(RuntimeError):
+    """The history row changed after it was selected for deletion."""
+
+
+def delete_generation_for_user(
+    generation: GenerationRecord,
+    delete_images: Callable[[GenerationRecord], None],
+) -> bool:
+    """Verify ownership around storage deletion; hold the write lock only for SQL."""
+    def matches(current: GenerationRecord | None) -> bool:
+        return current is not None and current.status == "success" and current.id == generation.id and (
+            current.image_1_key,
+            current.image_2_key,
+            current.image_3_key,
+            current.image_4_key,
+        ) == (
+            generation.image_1_key,
+            generation.image_2_key,
+            generation.image_3_key,
+            generation.image_4_key,
+        )
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM generations WHERE generation_id = ? AND user_id = ?",
+            (generation.generation_id, generation.user_id),
+        ).fetchone()
+        current = row_to_generation(row)
+        if current is None:
+            return False
+        if not matches(current):
+            raise GenerationDeleteConflict("Generation status or image keys changed.")
+
+    delete_images(current)
+
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM generations WHERE generation_id = ? AND user_id = ?",
+            (generation.generation_id, generation.user_id),
+        ).fetchone()
+        current = row_to_generation(row)
+        if current is None:
+            return False
+        if not matches(current):
+            raise GenerationDeleteConflict("Generation status or image keys changed.")
+        cursor = connection.execute(
+            """
+            DELETE FROM generations
+            WHERE id = ? AND generation_id = ? AND user_id = ? AND status = 'success'
+              AND image_1_key = ? AND image_2_key = ?
+              AND image_3_key = ? AND image_4_key = ?
+            """,
+            (
+                current.id, current.generation_id, current.user_id,
+                current.image_1_key, current.image_2_key,
+                current.image_3_key, current.image_4_key,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise GenerationDeleteConflict("Generation deletion affected an unexpected number of rows.")
+    return True
 
 
 def delete_user(user_id: int) -> bool:

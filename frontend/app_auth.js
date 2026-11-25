@@ -35,6 +35,8 @@ const generateTaskPollMs = 2500;
 let activeGenerateTaskId = "";
 let resultRendered = false;
 let historyLoaded = false;
+let activeResultGenerationId = "";
+let selectedHistoryGenerationId = "";
 
 loadCurrentUser();
 frontInput.addEventListener("change", () => updatePreview(frontInput, frontPreview, frontFileName));
@@ -179,6 +181,7 @@ async function handleSubmit(event) {
   setLoading(true);
   setStatus("正在生成，请稍候...", "loading");
   activeGenerateTaskId = "";
+  activeResultGenerationId = "";
   resultRendered = false;
   meta.hidden = true;
   meta.textContent = "";
@@ -197,6 +200,7 @@ async function handleSubmit(event) {
     }
 
     if (Array.isArray(data.images) && data.images.length > 0) {
+      activeResultGenerationId = data.generation_id || "";
       setStatus("生成完成。", "success");
       renderImagesOnce(data.images, data.marketing || {}, data.task_id || task.task_id);
       historyLoaded = false;
@@ -390,6 +394,7 @@ async function loadGenerationHistory() {
   historyList.appendChild(createEmptyState("历史记录加载中..."));
   historyDetail.hidden = true;
   historyDetail.replaceChildren();
+  selectedHistoryGenerationId = "";
 
   try {
     const response = await fetch("/api/generations");
@@ -421,6 +426,17 @@ function renderGenerationHistory(generations) {
   generations.forEach((generation) => {
     const card = document.createElement("article");
     card.className = "history-card";
+    card.dataset.generationId = generation.generation_id;
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", "查看历史记录详情");
+    card.addEventListener("click", () => loadGenerationDetail(generation.generation_id));
+    card.addEventListener("keydown", (event) => {
+      if (event.target === card && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        loadGenerationDetail(generation.generation_id);
+      }
+    });
 
     const header = document.createElement("div");
     header.className = "history-card-header";
@@ -429,13 +445,73 @@ function renderGenerationHistory(generations) {
     time.textContent = formatBeijingDateTime(generation.created_at);
     header.appendChild(time);
 
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "history-delete-button";
+    deleteButton.textContent = "删除";
+    deleteButton.setAttribute("aria-label", "删除这条历史记录");
+    deleteButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteGenerationHistory(generation.generation_id, card, deleteButton);
+    });
+    header.appendChild(deleteButton);
+
     card.appendChild(header);
     card.appendChild(createHistoryImageGrid(generation.images || [], generation.generation_id, true));
     historyList.appendChild(card);
   });
 }
 
+async function deleteGenerationHistory(generationId, card, deleteButton) {
+  if (!window.confirm("确定永久删除这条历史记录吗？四张图片、营销文案和历史记录都将删除；已消耗的额度不会退还。")) {
+    return;
+  }
+  deleteButton.disabled = true;
+  deleteButton.textContent = "删除中...";
+  const feedback = document.createElement("p");
+  feedback.className = "history-delete-feedback";
+  feedback.setAttribute("role", "alert");
+  card.querySelector(".history-delete-feedback")?.remove();
+
+  try {
+    const response = await fetch(`/api/generations/${encodeURIComponent(generationId)}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
+    if ((!response.ok || !data.success) && response.status !== 404) {
+      const message = typeof data.detail === "string" ? data.detail : "删除失败，请重试。";
+      const prefix = data.partial_deletion ? "部分删除失败：" : "删除失败：";
+      throw new Error(prefix + message);
+    }
+    card.remove();
+    if (!historyList.querySelector(".history-card")) {
+      historyList.appendChild(createEmptyState("暂无历史生成记录\n完成第一次生成后会显示在这里。"));
+    }
+    if (selectedHistoryGenerationId === generationId) {
+      selectedHistoryGenerationId = "";
+      historyDetail.hidden = true;
+      historyDetail.replaceChildren();
+    }
+    if (activeResultGenerationId === generationId) {
+      activeResultGenerationId = "";
+      resultRendered = false;
+      result.className = "result-empty";
+      result.textContent = "该生成结果已删除。";
+      meta.hidden = true;
+      meta.textContent = "";
+    }
+  } catch (error) {
+    feedback.textContent = error.message || "删除失败，请重试。";
+    card.appendChild(feedback);
+    deleteButton.textContent = "重试删除";
+    deleteButton.disabled = false;
+  }
+}
+
 async function loadGenerationDetail(generationId) {
+  selectedHistoryGenerationId = generationId;
   historyDetail.hidden = false;
   historyDetail.replaceChildren(createEmptyState("历史详情加载中..."));
 
@@ -452,8 +528,10 @@ async function loadGenerationDetail(generationId) {
     if (!response.ok || !data.success || !data.generation) {
       throw new Error(data.detail || "历史详情加载失败，请稍后重试。");
     }
+    if (selectedHistoryGenerationId !== generationId) return;
     renderGenerationDetail(data.generation);
   } catch (error) {
+    if (selectedHistoryGenerationId !== generationId) return;
     historyDetail.replaceChildren(createEmptyState(error.message || "历史详情加载失败，请稍后重试。"));
   }
 }

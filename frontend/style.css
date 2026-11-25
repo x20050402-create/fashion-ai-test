@@ -439,6 +439,34 @@ input[type="file"] {
   font-size: 16px;
 }
 
+.history-card:focus-visible {
+  outline: 3px solid var(--focus);
+}
+
+.history-delete-button {
+  border: 1px solid #b84c4c;
+  border-radius: 6px;
+  background: #fff;
+  color: #9d3030;
+  padding: 7px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.history-delete-button:hover:not(:disabled) {
+  background: #fff0f0;
+}
+
+.history-delete-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.history-delete-feedback {
+  margin: 12px 0 0;
+  color: #9d3030;
+}
+
 .history-thumb-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

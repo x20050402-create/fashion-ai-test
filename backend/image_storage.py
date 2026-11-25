@@ -113,6 +113,15 @@ class TosStorageClient:
         except Exception as exc:
             raise TosStorageError(f"TOS delete failed for object_key={object_key}") from exc
 
+    def delete_object_if_exists(self, object_key: str) -> None:
+        """A missing object is safe to retry; all other SDK errors propagate."""
+        try:
+            self.client.delete_object(self.config.bucket, object_key)
+        except Exception as exc:
+            if _is_tos_missing_object_error(exc):
+                return
+            raise TosStorageError(f"TOS delete failed for object_key={object_key}") from exc
+
     def object_exists(self, object_key: str) -> bool:
         try:
             self.client.head_object(self.config.bucket, object_key)
@@ -146,3 +155,10 @@ def _is_tos_not_found_error(exc: Exception) -> bool:
     code = str(getattr(exc, "code", "")).lower()
     message = str(getattr(exc, "message", "") or exc).lower()
     return status_code == 404 or code in {"nosuchkey", "notfound"} or "not found" in message
+
+
+def _is_tos_missing_object_error(exc: Exception) -> bool:
+    code = str(getattr(exc, "code", "") or "").lower()
+    return code in {"nosuchkey", "nosuchobject"} or (
+        getattr(exc, "status_code", None) == 404 and code == "notfound"
+    )

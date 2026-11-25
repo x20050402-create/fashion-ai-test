@@ -55,7 +55,9 @@ from .database import (
     adjust_user_credits,
     create_generation_record_and_decrement_credit,
     create_user,
+    delete_generation_for_user,
     delete_user,
+    GenerationDeleteConflict,
     get_generation_for_user,
     get_user_by_id,
     get_user_by_username,
@@ -686,6 +688,12 @@ async def get_generate_task(
     if task_status not in GENERATION_POLL_STATUSES:
         task_status = "failed"
 
+    if task_status == "success" and isinstance(task.get("result"), dict):
+        result_generation_id = task["result"].get("generation_id")
+        if result_generation_id and get_generation_for_user(result_generation_id, current_user.id) is None:
+            GENERATION_TASKS.pop(task_id, None)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="生成任务不存在。")
+
     response = {
         "success": True,
         "task_id": task_id,
@@ -751,6 +759,140 @@ async def get_generation_history_detail(
         "success": True,
         "generation": _generation_record_to_api(generation, include_detail=True),
     }
+
+
+class GenerationImageDeleteError(RuntimeError):
+    def __init__(self, *, partial: bool) -> None:
+        super().__init__("Generation image deletion failed.")
+        self.partial = partial
+
+
+@app.delete("/api/generations/{generation_id}")
+def delete_generation_history(
+    generation_id: str,
+    current_user: User = Depends(require_current_user),
+):
+    if not re.fullmatch(r"[0-9a-f]{32}", generation_id):
+        raise HTTPException(status_code=400, detail="无效的历史记录 ID。")
+
+    # task_id is distinct from generation_id. Only completed task results carry
+    # a generation_id; pending/running tasks are never deletion targets.
+    for task_id, task in list(GENERATION_TASKS.items()):
+        if task.get("user_id") != current_user.id:
+            continue
+        if task_id == generation_id and task.get("status") in {"pending", "running"}:
+            raise HTTPException(status_code=409, detail="生成任务尚未完成，不能删除。")
+        if (task.get("status") in {"pending", "running"}
+                and isinstance(task.get("result"), dict)
+                and task["result"].get("generation_id") == generation_id):
+            raise HTTPException(status_code=409, detail="生成任务尚未完成，不能删除。")
+
+    try:
+        generation = get_generation_for_user(generation_id, current_user.id)
+    except Exception as exc:
+        logger.exception("Generation deletion lookup failed: generation_id=%s user_id=%s", generation_id, current_user.id)
+        raise HTTPException(status_code=500, detail="历史记录查询失败，请稍后重试。") from exc
+    if generation is None:
+        raise HTTPException(status_code=404, detail="历史记录不存在。")
+
+    storage_progress = {"deleted": False}
+    try:
+        deleted = delete_generation_for_user(
+            generation,
+            lambda record: _delete_generation_images(record, storage_progress),
+        )
+    except ValueError as exc:
+        logger.warning("Generation deletion rejected unsafe image keys: generation_id=%s user_id=%s", generation_id, current_user.id)
+        return JSONResponse(status_code=409, content={
+            "success": False, "error_code": "unsafe_image_keys", "partial_deletion": False,
+            "detail": "历史图片归属无法确认，已保留记录，请联系管理员。",
+        })
+    except GenerationDeleteConflict as exc:
+        logger.warning("Generation deletion conflict: generation_id=%s user_id=%s error=%s", generation_id, current_user.id, exc)
+        return JSONResponse(status_code=409, content={
+            "success": False, "error_code": "record_changed", "partial_deletion": storage_progress["deleted"],
+            "detail": "历史记录已变化，请刷新后重试。",
+        })
+    except GenerationImageDeleteError:
+        logger.exception("Generation image deletion failed: generation_id=%s user_id=%s", generation_id, current_user.id)
+        return JSONResponse(status_code=502, content={
+            "success": False, "error_code": "storage_delete_failed",
+            "partial_deletion": storage_progress["deleted"],
+            "detail": "部分图片删除失败，请重试。" if storage_progress["deleted"] else "图片删除失败，记录已保留，请重试。",
+        })
+    except Exception:
+        logger.exception("Generation database deletion failed: generation_id=%s user_id=%s", generation_id, current_user.id)
+        return JSONResponse(status_code=500, content={
+            "success": False, "error_code": "database_delete_failed",
+            "partial_deletion": storage_progress["deleted"],
+            "detail": "图片可能已删除，但历史记录已保留，请重试。" if storage_progress["deleted"] else "删除失败，历史记录已保留，请重试。",
+        })
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail="历史记录不存在。")
+    for task_id, task in list(GENERATION_TASKS.items()):
+        if (task.get("user_id") == current_user.id and task.get("status") == "success"
+                and isinstance(task.get("result"), dict)
+                and task["result"].get("generation_id") == generation_id):
+            GENERATION_TASKS.pop(task_id, None)
+    return {"success": True, "generation_id": generation_id, "deleted_images": 4}
+
+
+def _delete_generation_images(record: GenerationRecord, progress: dict[str, bool]) -> None:
+    keys = (record.image_1_key, record.image_2_key, record.image_3_key, record.image_4_key)
+    if not re.fullmatch(r"[0-9a-f]{32}", record.generation_id):
+        raise ValueError("Unsafe generation ID.")
+    if len(set(keys)) != 4:
+        raise ValueError("Empty or duplicate image keys.")
+
+    filenames: list[str] = []
+    for index, key in enumerate(keys, start=1):
+        match = re.fullmatch(
+            rf"generated_images/{record.user_id}/{record.generation_id}/image_{index}(\.(?:jpg|png|webp|gif))",
+            key,
+        )
+        if match is None:
+            raise ValueError("Image key does not belong to this generation.")
+        filenames.append(f"{record.generation_id}_{index}{match.group(1)}")
+
+    # Match the legacy read path exactly. Resolve both directories and files so
+    # a symlink cannot lead deletion outside this user's generated_images dir.
+    raw_root = _generated_images_root()
+    root = raw_root.resolve()
+    if raw_root.is_symlink() or root.parent != _persistent_data_root().resolve():
+        raise ValueError("Unsafe legacy image root.")
+    raw_user_dir = _generated_images_user_dir(record.user_id)
+    user_dir = raw_user_dir.resolve()
+    if user_dir != root / str(record.user_id) or raw_user_dir.is_symlink():
+        raise ValueError("Unsafe legacy image directory.")
+    local_paths: list[Path] = []
+    for name in filenames:
+        candidate = user_dir / name
+        if candidate.is_symlink():
+            raise ValueError("Unsafe legacy image symlink.")
+        path = candidate.resolve()
+        if path.parent != user_dir:
+            raise ValueError("Unsafe legacy image path.")
+        local_paths.append(path)
+
+    if is_tos_storage_enabled():
+        try:
+            storage = TosStorageClient()
+            for key in keys:
+                storage.delete_object_if_exists(key)
+                progress["deleted"] = True
+        except (TosStorageConfigError, TosStorageError) as exc:
+            raise GenerationImageDeleteError(partial=progress["deleted"]) from exc
+
+    for path in local_paths:
+        try:
+            if path.is_file():
+                path.unlink()
+                progress["deleted"] = True
+            elif path.exists():
+                raise OSError("Expected a generated image file.")
+        except OSError as exc:
+            raise GenerationImageDeleteError(partial=progress["deleted"]) from exc
 
 
 @app.post("/api/generate")
