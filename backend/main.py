@@ -294,7 +294,7 @@ async def image_proxy(
 
 
 @app.get("/api/generated-images/{filename}")
-async def generated_image(
+def generated_image(
     filename: str,
     current_user: User = Depends(require_current_user),
 ) -> Response:
