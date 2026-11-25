@@ -425,6 +425,35 @@ input[type="file"] {
   padding: 18px;
 }
 
+.history-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.history-detail {
+  width: min(960px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(90vh, 900px);
+  margin: auto;
+  overflow-y: auto;
+}
+
+.history-detail::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.history-detail-header {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 14px;
+}
+
+.history-detail .image-grid {
+  margin-top: 14px;
+}
+
 .history-card-header {
   display: flex;
   gap: 12px;

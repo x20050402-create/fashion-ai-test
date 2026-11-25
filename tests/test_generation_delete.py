@@ -140,6 +140,16 @@ class GenerationDeleteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tos.deleted, [])
         self.assertIsNotNone(database.get_generation_for_user(generation_id, self.owner.id))
 
+    async def test_history_detail_is_limited_to_record_owner(self):
+        generation_id, _ = self.add_generation()
+        url = f"/api/generations/{generation_id}"
+        self.assertEqual((await self.client.get(url)).status_code, 401)
+        self.assertEqual((await self.client.get(url, cookies=self.cookie(self.other))).status_code, 404)
+        self.assertEqual((await self.client.get(url, cookies=self.cookie(self.admin))).status_code, 404)
+        response = await self.client.get(url, cookies=self.cookie(self.owner))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["generation"]["generation_id"], generation_id)
+
     async def test_login_and_history_view_still_work(self):
         generation_id, _ = self.add_generation()
         with patch.object(auth, "PASSWORD_ITERATIONS", 1000):

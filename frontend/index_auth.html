@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>AI 服装电商智能生成助手 V1.1</title>
-    <link rel="stylesheet" href="/static/style.css?v=history-delete-1" />
+    <link rel="stylesheet" href="/static/style.css?v=history-detail-1" />
   </head>
   <body>
     <main class="page-shell">
@@ -93,11 +93,16 @@
           <div id="history-list" class="history-list">
             <div class="result-empty">历史记录加载中...</div>
           </div>
-          <div id="history-detail" class="history-detail" hidden></div>
+          <dialog id="history-detail" class="history-detail" aria-label="历史记录详情" hidden>
+            <div class="history-detail-header">
+              <button id="history-detail-close" class="secondary-button" type="button">关闭</button>
+            </div>
+            <div id="history-detail-content"></div>
+          </dialog>
         </section>
       </section>
     </main>
 
-    <script src="/static/app_auth.js?v=history-list-only-1" defer></script>
+    <script src="/static/app_auth.js?v=history-detail-1" defer></script>
   </body>
 </html>

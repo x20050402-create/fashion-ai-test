@@ -29,6 +29,8 @@ const historyView = document.querySelector("#history-view");
 const historyRefreshButton = document.querySelector("#history-refresh-button");
 const historyList = document.querySelector("#history-list");
 const historyDetail = document.querySelector("#history-detail");
+const historyDetailContent = document.querySelector("#history-detail-content");
+const historyDetailClose = document.querySelector("#history-detail-close");
 
 const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const generateTaskPollMs = 2500;
@@ -37,6 +39,10 @@ let resultRendered = false;
 let historyLoaded = false;
 let activeResultGenerationId = "";
 let selectedHistoryGenerationId = "";
+let historyDetailLoaded = false;
+let historyDetailRequest = null;
+let historyDetailRequestId = 0;
+let historyScrollPosition = 0;
 
 loadCurrentUser();
 frontInput.addEventListener("change", () => updatePreview(frontInput, frontPreview, frontFileName));
@@ -46,6 +52,12 @@ logoutButton.addEventListener("click", handleLogout);
 generateTab.addEventListener("click", () => showView("generate"));
 historyTab.addEventListener("click", () => showView("history"));
 historyRefreshButton.addEventListener("click", loadGenerationHistory);
+historyDetailClose.addEventListener("click", () => historyDetail.close());
+historyDetail.addEventListener("close", () => {
+  if (historyDetail.open) return;
+  closeHistoryDetail();
+  window.scrollTo(0, historyScrollPosition);
+});
 
 async function loadCurrentUser() {
   try {
@@ -389,12 +401,10 @@ function addImageCacheBuster(imageUrl, taskId) {
 }
 
 async function loadGenerationHistory() {
+  closeHistoryDetail();
   historyRefreshButton.disabled = true;
   historyList.innerHTML = "";
   historyList.appendChild(createEmptyState("历史记录加载中..."));
-  historyDetail.hidden = true;
-  historyDetail.replaceChildren();
-  selectedHistoryGenerationId = "";
 
   try {
     const response = await fetch("/api/generations");
@@ -435,6 +445,18 @@ function renderGenerationHistory(generations) {
     time.textContent = formatBeijingDateTime(generation.created_at);
     header.appendChild(time);
 
+    const actions = document.createElement("div");
+    actions.className = "history-card-actions";
+    const detailButton = document.createElement("button");
+    detailButton.type = "button";
+    detailButton.className = "secondary-button";
+    detailButton.textContent = "查看详情";
+    detailButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      loadGenerationDetail(generation.generation_id);
+    });
+    actions.appendChild(detailButton);
+
     const deleteButton = document.createElement("button");
     deleteButton.type = "button";
     deleteButton.className = "history-delete-button";
@@ -444,7 +466,8 @@ function renderGenerationHistory(generations) {
       event.stopPropagation();
       deleteGenerationHistory(generation.generation_id, card, deleteButton);
     });
-    header.appendChild(deleteButton);
+    actions.appendChild(deleteButton);
+    header.appendChild(actions);
 
     card.appendChild(header);
     card.appendChild(createHistoryImageGrid(generation.images || [], generation.generation_id, true));
@@ -480,9 +503,7 @@ async function deleteGenerationHistory(generationId, card, deleteButton) {
       historyList.appendChild(createEmptyState("暂无历史生成记录\n完成第一次生成后会显示在这里。"));
     }
     if (selectedHistoryGenerationId === generationId) {
-      selectedHistoryGenerationId = "";
-      historyDetail.hidden = true;
-      historyDetail.replaceChildren();
+      closeHistoryDetail();
     }
     if (activeResultGenerationId === generationId) {
       activeResultGenerationId = "";
@@ -500,14 +521,39 @@ async function deleteGenerationHistory(generationId, card, deleteButton) {
   }
 }
 
-async function loadGenerationDetail(generationId) {
+function closeHistoryDetail() {
+  historyDetailRequestId += 1;
+  historyDetailRequest?.abort();
+  historyDetailRequest = null;
+  selectedHistoryGenerationId = "";
+  historyDetailLoaded = false;
+  if (historyDetail.open) historyDetail.close();
+  historyDetail.hidden = true;
+  historyDetailContent.replaceChildren();
+}
+
+async function loadGenerationDetail(generationId, forceReload = false) {
+  if (!forceReload && historyDetail.open && selectedHistoryGenerationId === generationId &&
+      (historyDetailLoaded || historyDetailRequest)) return;
+
+  historyDetailRequest?.abort();
+  const requestId = ++historyDetailRequestId;
+  const controller = new AbortController();
+  historyDetailRequest = controller;
   selectedHistoryGenerationId = generationId;
-  historyDetail.hidden = false;
-  historyDetail.replaceChildren(createEmptyState("历史详情加载中..."));
+  historyDetailLoaded = false;
+  if (!historyDetail.open) {
+    historyScrollPosition = window.scrollY;
+    historyDetail.hidden = false;
+    historyDetail.showModal();
+  }
+  historyDetail.scrollTop = 0;
+  historyDetailContent.replaceChildren(createEmptyState("历史详情加载中..."));
 
   try {
-    const response = await fetch(`/api/generations/${encodeURIComponent(generationId)}`);
+    const response = await fetch(`/api/generations/${encodeURIComponent(generationId)}`, { signal: controller.signal });
     const data = await response.json().catch(() => ({}));
+    if (!historyDetail.open || requestId !== historyDetailRequestId) return;
     if (response.status === 401) {
       window.location.href = "/login";
       return;
@@ -518,11 +564,20 @@ async function loadGenerationDetail(generationId) {
     if (!response.ok || !data.success || !data.generation) {
       throw new Error(data.detail || "历史详情加载失败，请稍后重试。");
     }
-    if (selectedHistoryGenerationId !== generationId) return;
+    if (!historyDetail.open || requestId !== historyDetailRequestId) return;
     renderGenerationDetail(data.generation);
+    historyDetailLoaded = true;
   } catch (error) {
-    if (selectedHistoryGenerationId !== generationId) return;
-    historyDetail.replaceChildren(createEmptyState(error.message || "历史详情加载失败，请稍后重试。"));
+    if (!historyDetail.open || requestId !== historyDetailRequestId || error.name === "AbortError") return;
+    const message = createEmptyState(error.message || "历史详情加载失败，请稍后重试。");
+    const retryButton = document.createElement("button");
+    retryButton.type = "button";
+    retryButton.className = "secondary-button";
+    retryButton.textContent = "重新加载详情";
+    retryButton.addEventListener("click", () => loadGenerationDetail(generationId, true));
+    historyDetailContent.replaceChildren(message, retryButton);
+  } finally {
+    if (requestId === historyDetailRequestId) historyDetailRequest = null;
   }
 }
 
@@ -540,7 +595,7 @@ function renderGenerationDetail(generation) {
     fragment.appendChild(marketing);
   }
 
-  historyDetail.replaceChildren(fragment);
+  historyDetailContent.replaceChildren(fragment);
 }
 
 function createHistoryImageGrid(images, generationId, isThumbnail) {
@@ -582,11 +637,20 @@ function createHistoryMarketing(generation) {
   block.appendChild(title);
 
   const list = document.createElement("dl");
-  appendCopyField(list, "小红书标题", normalizeTitleList(generation.xiaohongshu_titles).join("\n"));
-  appendCopyField(list, "小红书正文", generation.xiaohongshu_content || "");
-  appendCopyField(list, "朋友圈文案", generation.wechat_copy || "");
-
-  appendMarketingFields(list, generation.marketing || {});
+  const marketing = generation.marketing || {};
+  const titles = normalizeTitleList(generation.xiaohongshu_titles);
+  appendCopyField(list, "小红书标题", (titles.length ? titles : normalizeTitleList(
+    marketing.xiaohongshu_titles || marketing.xiaohongshu_title || marketing.xhs_titles ||
+    marketing.xhs_title || marketing["小红书标题"] || marketing["小红书标题列表"]
+  )).join("\n"));
+  appendCopyField(list, "小红书正文", firstMarketingText(
+    generation.xiaohongshu_content, marketing.xiaohongshu_content, marketing.xhs_content,
+    marketing["小红书正文"], marketing["小红书文案"]
+  ));
+  appendCopyField(list, "朋友圈文案", firstMarketingText(
+    generation.wechat_copy, marketing.wechat_copy, marketing.moments_copy,
+    marketing["朋友圈文案"], marketing["微信朋友圈文案"]
+  ));
   if (list.children.length === 0) {
     return null;
   }
@@ -615,22 +679,22 @@ function appendCopyField(list, label, value) {
   list.append(term, detail, copyButton);
 }
 
-function appendMarketingFields(list, marketing) {
-  const shownLabels = new Set(["小红书标题", "小红书正文", "朋友圈文案"]);
-  Object.entries(marketing || {}).forEach(([key, value]) => {
-    if (value === null || value === "" || shownLabels.has(key)) {
-      return;
-    }
-    const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-    appendCopyField(list, key, text);
-  });
+function firstMarketingText(...values) {
+  return values.find((value) => typeof value === "string" && value.trim() &&
+    !/^[\[{].*[\]}]$/s.test(value.trim())) || "";
 }
 
 function normalizeTitleList(value) {
   if (Array.isArray(value)) {
-    return value.map((item) => String(item)).filter(Boolean);
+    return value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim());
   }
   if (typeof value === "string" && value) {
+    if (value.trim().startsWith("[")) {
+      try {
+        const parsed = JSON.parse(value);
+        if (Array.isArray(parsed)) return normalizeTitleList(parsed);
+      } catch { return []; }
+    }
     return [value];
   }
   return [];
