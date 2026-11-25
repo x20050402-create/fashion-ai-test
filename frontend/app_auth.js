@@ -427,16 +427,6 @@ function renderGenerationHistory(generations) {
     const card = document.createElement("article");
     card.className = "history-card";
     card.dataset.generationId = generation.generation_id;
-    card.tabIndex = 0;
-    card.setAttribute("role", "button");
-    card.setAttribute("aria-label", "查看历史记录详情");
-    card.addEventListener("click", () => loadGenerationDetail(generation.generation_id));
-    card.addEventListener("keydown", (event) => {
-      if (event.target === card && (event.key === "Enter" || event.key === " ")) {
-        event.preventDefault();
-        loadGenerationDetail(generation.generation_id);
-      }
-    });
 
     const header = document.createElement("div");
     header.className = "history-card-header";
