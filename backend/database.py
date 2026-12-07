@@ -1,9 +1,126 @@
 import os
 import sqlite3
+import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+
+def _init_contexts(connection):
+    connection.execute("""CREATE TABLE IF NOT EXISTS generation_contexts (
+        generation_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, task_id TEXT UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('PENDING','UPLOADING','COMPLETED','PARTIAL','ERROR','DELETING','DELETE_ERROR')),
+        front_object_key TEXT, back_object_key TEXT,
+        front_mime TEXT, back_mime TEXT, front_format TEXT, back_format TEXT,
+        front_bytes INTEGER, back_bytes INTEGER, front_sha256 TEXT, back_sha256 TEXT,
+        front_state TEXT NOT NULL, back_state TEXT NOT NULL,
+        fashion_analysis_json TEXT, qwen_plan_json TEXT, executed_prompts_json TEXT, selection_json TEXT,
+        snapshot_schema_version INTEGER NOT NULL DEFAULT 1, gemini_model TEXT, qwen_model TEXT,
+        stage_id TEXT NOT NULL UNIQUE, spool_ready_at TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0,
+        last_error_code TEXT, worker_epoch TEXT, heartbeat_at TEXT,
+        state_version INTEGER NOT NULL DEFAULT 0, upload_attempt_id TEXT,
+        delete_requested_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    )""")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_context_work ON generation_contexts(status,next_retry_at)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_context_user ON generation_contexts(user_id,status)")
+
+
+@contextmanager
+def context_connection():
+    # Separate short transactions: never hold the SQLite writer across storage I/O.
+    connection = get_connection()
+    try:
+        connection.execute('PRAGMA busy_timeout=100')
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def get_generation_context(generation_id):
+    with context_connection() as c:
+        row = c.execute('SELECT * FROM generation_contexts WHERE generation_id=?', (generation_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_context_for_stage(stage_id):
+    # The UNIQUE stage_id is also the durable binding before a manifest exists.
+    with context_connection() as c:
+        row = c.execute('SELECT * FROM generation_contexts WHERE stage_id=?', (stage_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_context_for_user(generation_id, user_id):
+    with context_connection() as c:
+        row = c.execute("""SELECT x.* FROM generation_contexts x
+            JOIN generations g ON g.generation_id=x.generation_id AND g.user_id=x.user_id
+            JOIN users u ON u.id=x.user_id
+            WHERE x.generation_id=? AND x.user_id=? AND g.status='success'""", (generation_id,user_id)).fetchone()
+        return dict(row) if row else None
+
+
+def list_generation_contexts():
+    with context_connection() as c:
+        return [dict(r) for r in c.execute('SELECT * FROM generation_contexts ORDER BY created_at')]
+
+
+def register_generation_context(generation_id, user_id, task_id, manifest, snapshot, ready):
+    from .image_storage import build_original_object_key
+    data = dict(generation_id=generation_id, user_id=user_id, task_id=task_id,
+                stage_id=manifest['stage_id'], status='PENDING' if ready else 'ERROR',
+                spool_ready_at=utc_now_text() if ready else None,
+                last_error_code=None if ready else 'SPOOL_WAIT_TIMEOUT',
+                created_at=utc_now_text(), updated_at=utc_now_text())
+    for role in ('front','back'):
+        meta = manifest['images'].get(role)
+        data[role+'_state'] = 'PENDING' if meta else 'NOT_PROVIDED'
+        if meta:
+            for field in ('mime','format','bytes','sha256'):
+                data[role+'_'+field] = meta[field]
+            data[role+'_object_key'] = build_original_object_key(user_id,generation_id,role,meta['format'])
+    for name in ('fashion_analysis','qwen_plan','executed_prompts','selection'):
+        value = snapshot.get(name)
+        data[name+'_json'] = json.dumps(value,ensure_ascii=False) if value is not None else None
+    for name in ('gemini_model','qwen_model'):
+        value = snapshot.get(name)
+        data[name] = value if isinstance(value,str) else None
+    with context_connection() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if not c.execute('SELECT 1 FROM users WHERE id=?',(user_id,)).fetchone():
+            raise GenerationDeleteConflict('Account no longer exists.')
+        c.execute('INSERT INTO generation_contexts ('+','.join(data)+') VALUES ('+','.join('?' for _ in data)+')',tuple(data.values()))
+    return get_generation_context(generation_id)
+
+
+_CONTEXT_MUTABLE = {'status','front_state','back_state','spool_ready_at','retry_count','next_retry_at',
+                    'last_error_code','worker_epoch','heartbeat_at','upload_attempt_id','delete_requested_at'}
+
+
+def update_generation_context(row, **changes):
+    # Snapshot columns are intentionally excluded. Stale attempts cannot publish state.
+    if not changes or set(changes) - _CONTEXT_MUTABLE:
+        raise ValueError('Invalid context state update.')
+    changes['updated_at'] = utc_now_text()
+    with context_connection() as c:
+        cursor = c.execute('UPDATE generation_contexts SET '+','.join(k+'=?' for k in changes)+
+            ',state_version=state_version+1 WHERE generation_id=? AND state_version=? AND status=? '
+            'AND upload_attempt_id IS ?', (*changes.values(),row['generation_id'],row['state_version'],
+                                          row['status'],row['upload_attempt_id']))
+        if cursor.rowcount != 1:
+            raise GenerationDeleteConflict('Context state changed.')
+    return get_generation_context(row['generation_id'])
+
+
+def discard_uncommitted_context(row):
+    with context_connection() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if c.execute('SELECT 1 FROM generations WHERE generation_id=?',(row['generation_id'],)).fetchone():
+            raise GenerationDeleteConflict('History already exists.')
+        c.execute('DELETE FROM generation_contexts WHERE generation_id=? AND state_version=?',
+                  (row['generation_id'],row['state_version']))
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -112,6 +229,7 @@ def init_db() -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_generations_user_created ON generations(user_id, created_at DESC)"
         )
+        _init_contexts(connection)
 
 
 def row_to_user(row: sqlite3.Row | None) -> User | None:
@@ -220,6 +338,7 @@ class GenerationDeleteConflict(RuntimeError):
 def delete_generation_for_user(
     generation: GenerationRecord,
     delete_images: Callable[[GenerationRecord], None],
+    *, context_attempt: str | None = None,
 ) -> bool:
     """Verify ownership around storage deletion; hold the write lock only for SQL."""
     def matches(current: GenerationRecord | None) -> bool:
@@ -246,6 +365,12 @@ def delete_generation_for_user(
         if not matches(current):
             raise GenerationDeleteConflict("Generation status or image keys changed.")
 
+        # Optional inspection tombstone commits before storage I/O. This blocks
+        # discovery/publication even for legacy history without an original context.
+        from .inspection.repository import mark_history_deleting
+        if not mark_history_deleting(connection, generation.generation_id, generation.user_id, current.id):
+            return False
+
     delete_images(current)
 
     with get_connection() as connection:
@@ -259,6 +384,13 @@ def delete_generation_for_user(
             return False
         if not matches(current):
             raise GenerationDeleteConflict("Generation status or image keys changed.")
+        context = connection.execute("SELECT * FROM generation_contexts WHERE generation_id=?",
+                                     (generation.generation_id,)).fetchone()
+        if context is not None:
+            if (context['status'] != 'DELETING' or context['upload_attempt_id'] != context_attempt
+                    or context['user_id'] != generation.user_id):
+                raise GenerationDeleteConflict("Context deletion ownership changed.")
+            connection.execute("DELETE FROM generation_contexts WHERE generation_id=?", (generation.generation_id,))
         cursor = connection.execute(
             """
             DELETE FROM generations
@@ -279,6 +411,12 @@ def delete_generation_for_user(
 
 def delete_user(user_id: int) -> bool:
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute(
+            "SELECT 1 FROM generations WHERE user_id=? UNION ALL SELECT 1 FROM generation_contexts WHERE user_id=? LIMIT 1",
+            (user_id, user_id),
+        ).fetchone():
+            raise GenerationDeleteConflict("Delete generation history before deleting this account.")
         cursor = connection.execute(
             "DELETE FROM users WHERE id = ?",
             (user_id,),

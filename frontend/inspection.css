@@ -1,0 +1,20 @@
+.inspection-panel { margin-top: 24px; padding: 20px; border: 1px solid #dce3ea; border-radius: 12px; background: #f8fafc; color: #243447; overflow-wrap: anywhere; }
+.inspection-panel h3 { margin-top: 0; }
+.inspection-panel p { line-height: 1.6; }
+.inspection-note { color: #526174; }
+.inspection-badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: .9rem; font-weight: 600; }
+.inspection-pass { background: #d9f2e6; color: #155d3f; }
+.inspection-warning { background: #fff0cf; color: #795000; }
+.inspection-fail { background: #fbe1e3; color: #922731; }
+.inspection-review { background: #e6eafa; color: #3f4f88; }
+.inspection-image-grid { display: grid; align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
+.inspection-not_checked, .inspection-not_applicable { background: #edf0f3; color: #526174; }
+.inspection-group { padding: 12px; border: 1px solid #dce3ea; border-radius: 8px; background: white; margin-bottom: 10px; }
+.inspection-group summary { cursor: pointer; font-weight: 600; line-height: 1.8; }
+.inspection-group ul { padding-left: 20px; }
+.inspection-issue { border-top: 1px solid #edf0f3; padding: 6px 0; }
+.inspection-issue p { margin: 6px 0; }
+.inspection-evidence { font-size: .9rem; color: #526174; }
+.inspection-references { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0; }
+.inspection-panel > button { margin: 10px 10px 0 0; }
+@media (max-width: 640px) { .inspection-image-grid { grid-template-columns: 1fr; } .inspection-panel { padding: 14px; } }

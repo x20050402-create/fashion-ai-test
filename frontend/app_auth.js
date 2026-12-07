@@ -36,6 +36,8 @@ const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const generateTaskPollMs = 2500;
 let activeGenerateTaskId = "";
 let resultRendered = false;
+let stopResultInspection = null;
+let stopDetailInspection = null;
 let historyLoaded = false;
 let activeResultGenerationId = "";
 let selectedHistoryGenerationId = "";
@@ -193,6 +195,8 @@ async function handleSubmit(event) {
   setLoading(true);
   setStatus("正在生成，请稍候...", "loading");
   activeGenerateTaskId = "";
+  stopResultInspection?.();
+  stopResultInspection = null;
   activeResultGenerationId = "";
   resultRendered = false;
   meta.hidden = true;
@@ -392,6 +396,8 @@ function renderImagesOnce(images, marketing, taskId) {
   }
 
   result.replaceChildren(fragment);
+  stopResultInspection?.();
+  stopResultInspection = window.PhotographyInspection?.mount(result, activeResultGenerationId) || null;
 }
 
 function addImageCacheBuster(imageUrl, taskId) {
@@ -506,6 +512,8 @@ async function deleteGenerationHistory(generationId, card, deleteButton) {
       closeHistoryDetail();
     }
     if (activeResultGenerationId === generationId) {
+      stopResultInspection?.();
+      stopResultInspection = null;
       activeResultGenerationId = "";
       resultRendered = false;
       result.className = "result-empty";
@@ -522,6 +530,8 @@ async function deleteGenerationHistory(generationId, card, deleteButton) {
 }
 
 function closeHistoryDetail() {
+  stopDetailInspection?.();
+  stopDetailInspection = null;
   historyDetailRequestId += 1;
   historyDetailRequest?.abort();
   historyDetailRequest = null;
@@ -535,6 +545,9 @@ function closeHistoryDetail() {
 async function loadGenerationDetail(generationId, forceReload = false) {
   if (!forceReload && historyDetail.open && selectedHistoryGenerationId === generationId &&
       (historyDetailLoaded || historyDetailRequest)) return;
+
+  stopDetailInspection?.();
+  stopDetailInspection = null;
 
   historyDetailRequest?.abort();
   const requestId = ++historyDetailRequestId;
@@ -596,6 +609,8 @@ function renderGenerationDetail(generation) {
   }
 
   historyDetailContent.replaceChildren(fragment);
+  stopDetailInspection?.();
+  stopDetailInspection = window.PhotographyInspection?.mount(historyDetailContent, generation.generation_id) || null;
 }
 
 function createHistoryImageGrid(images, generationId, isThumbnail) {

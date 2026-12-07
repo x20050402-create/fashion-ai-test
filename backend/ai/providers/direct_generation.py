@@ -193,6 +193,25 @@ class DirectGenerationProvider:
             raise images
         if isinstance(marketing, BaseException):
             raise PartialGenerationError(images, audit) from None
+        snapshot = {}
+        try:
+            from ..config import get_gemini_vision_model_name, get_qwen_marketing_model_name
+            snapshot = json.loads(json.dumps({
+                'fashion_analysis': analysis.to_dict(), 'qwen_plan': plan,
+                'executed_prompts': {str(i): {'prompt': entry['prompt'], 'source': entry['prompt_source']}
+                                     for i, entry in audit['images'].items()},
+                'selection': {'model': {key: getattr(model, key, None) for key in
+                    ('model_id', 'model_name', 'visual_age', 'temperament', 'hairstyle',
+                     'hair_color', 'body_type', 'fit_tags', 'suitable_products', 'model_prompt', 'model_profile')},
+                    'pose': {'pose_id': getattr(pose,'pose_id',None), 'pose_name': pose.pose_name,'pose_prompt':pose_prompt},
+                    'brand_image4_pose': audit.get('brand_image4_pose'), 'brand_mode': request.brand_mode,
+                    'footwear': {key: context.get(key) for key in
+                                 ('shoe_id','shoe_name','shoe_type','shoe_color','shoe_prompt','shoe_lock')}},
+                'gemini_model': getattr(self.vision,'model',None) or get_gemini_vision_model_name(),
+                'qwen_model': getattr(getattr(self.planner,'client',None),'model',None) or get_qwen_marketing_model_name(),
+            }, ensure_ascii=False))
+        except Exception:
+            logger.warning('Generation context snapshot unavailable: run_id=%s',audit['run_id'])
         return GenerationResult(success=True, images=images, marketing=marketing.to_dict(),
                                 usage={}, provider_metadata={'provider': 'direct', 'plan': plan,
-                                                             'diagnostics': audit})
+                                                             'diagnostics': audit, 'generation_context': snapshot})

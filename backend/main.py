@@ -25,6 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
+from .context_worker import ContextService
+from .context_spool import StageBusy
+from . import database as context_database
 from .ai.orchestrator import AIOrchestrator
 from .ai.brand_image import BrandImageError, compose_brand_image
 from .ai.schemas import GenerationImageInput, GenerationRequest, BrandModeError
@@ -137,6 +140,8 @@ IMAGE_PROXY_HEADERS = {
 GENERATION_POLL_STATUSES = {"pending", "running", "success", "failed"}
 GENERATION_TASKS: dict[str, dict] = {}
 AI_ORCHESTRATOR = AIOrchestrator()
+CONTEXT_SERVICE: ContextService | None = None
+INSPECTION_SERVICE = None
 
 app = FastAPI(title="AI服装电商智能生成助手 V0.1")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -217,6 +222,61 @@ class LowDiskSpaceError(RuntimeError):
 async def startup() -> None:
     validate_auth_settings()
     init_db()
+    global CONTEXT_SERVICE
+    try:
+        root = _persistent_data_root().resolve()
+        if os.getenv('APP_ENV', '').lower() == 'production':
+            if not os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or not context_database.get_database_path().resolve().is_relative_to(root):
+                raise ValueError('Persistent context storage is unavailable.')
+        service = ContextService(root, lambda record: _delete_generation_images(record, {'deleted': False}))
+        service.start()
+        CONTEXT_SERVICE = service
+    except Exception:
+        logger.warning('Original context persistence unavailable; generation remains enabled.')
+    await _start_inspections()
+
+
+@app.on_event('shutdown')
+async def shutdown_contexts():
+    global INSPECTION_SERVICE
+    inspection, INSPECTION_SERVICE = INSPECTION_SERVICE, None
+    if inspection:
+        await asyncio.to_thread(inspection.stop)
+    global CONTEXT_SERVICE
+    service, CONTEXT_SERVICE = CONTEXT_SERVICE, None
+    if service:
+        await asyncio.to_thread(service.stop)
+
+
+async def _start_inspections():
+    global INSPECTION_SERVICE
+    if os.getenv('INSPECTION_VISION_ENABLED') != '1':
+        return
+    try:
+        from .inspection.repository import InspectionRepository
+        from .inspection.service import InspectionService
+        from .inspection.vision import GeminiInspectionProvider, VisionConfig
+        root = _persistent_data_root().resolve(strict=True)
+        path = context_database.get_database_path()
+        if os.getenv('APP_ENV', '').lower() == 'production' and (
+                not os.getenv('APP_DATABASE_PATH') or not os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or
+                not path.resolve(strict=True).is_relative_to(root)):
+            raise ValueError('Persistent inspection storage is unavailable.')
+        repository = InspectionRepository(path)
+        service = InspectionService(repository, GeminiInspectionProvider(VisionConfig.from_environment()),
+            backend='tos' if is_tos_storage_enabled() else 'local', generated_root=_generated_images_root())
+        await asyncio.to_thread(service.start)
+        INSPECTION_SERVICE = service
+    except Exception:
+        logger.warning('Inspection startup deferred; generation remains enabled.')
+
+
+def _wake_inspections():
+    try:
+        if INSPECTION_SERVICE:
+            INSPECTION_SERVICE.notify()
+    except Exception:
+        logger.warning('Inspection notification deferred; successful history will be scanned.')
 
 
 @app.get("/")
@@ -516,6 +576,8 @@ async def admin_delete_user(
 
     try:
         deleted = delete_user(user_id)
+    except GenerationDeleteConflict as exc:
+        raise HTTPException(status_code=409, detail='请先清理该账号的生成历史及待处理资料。') from exc
     except Exception as exc:
         logger.exception(
             "Admin user delete failed: target_user_id=%s admin_user_id=%s",
@@ -761,6 +823,52 @@ async def get_generation_history_detail(
     }
 
 
+class InspectionRetryRequest(BaseModel):
+    inspection_id: str
+    state_version: int
+
+
+def _inspection_repository():
+    from .inspection.repository import InspectionRepository
+    return InspectionRepository(context_database.get_database_path())
+
+
+@app.get('/api/generations/{generation_id}/inspection')
+def get_generation_inspection(generation_id: str, current_user: User = Depends(require_current_user)):
+    from .inspection.repository import InspectionNotFound, public_inspection
+    if not re.fullmatch('[0-9a-f]{32}', generation_id):
+        raise HTTPException(status_code=400, detail='无效的历史记录 ID。')
+    try:
+        row, eligible = _inspection_repository().get(current_user.id, generation_id)
+        can_run = bool(INSPECTION_SERVICE and INSPECTION_SERVICE.available)
+        return {'success': True, 'inspection': public_inspection(row, can_run),
+                'pending_discovery': bool(can_run and eligible and row is None), 'enabled': can_run}
+    except InspectionNotFound:
+        raise HTTPException(status_code=404, detail='历史记录不存在或正在删除。') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='质检报告暂时无法读取，已生成图片不受影响。') from None
+
+
+@app.post('/api/generations/{generation_id}/inspection/retry')
+def retry_generation_inspection(generation_id: str, payload: InspectionRetryRequest,
+                               current_user: User = Depends(require_current_user)):
+    from .inspection.repository import InspectionConflict, InspectionNotFound
+    if not re.fullmatch('[0-9a-f]{32}', generation_id):
+        raise HTTPException(status_code=400, detail='无效的历史记录 ID。')
+    if not (INSPECTION_SERVICE and INSPECTION_SERVICE.available):
+        raise HTTPException(status_code=503, detail='质检暂未启用，请稍后重试。')
+    try:
+        _inspection_repository().retry(current_user.id, generation_id, payload.inspection_id, payload.state_version)
+    except InspectionNotFound:
+        raise HTTPException(status_code=404, detail='质检记录不存在或正在删除。') from None
+    except InspectionConflict:
+        raise HTTPException(status_code=409, detail='质检状态已变化，请刷新后重试。') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='质检暂时无法重试，已生成图片不受影响。') from None
+    _wake_inspections()
+    return {'success': True, 'inspection_status': 'PENDING'}
+
+
 class GenerationImageDeleteError(RuntimeError):
     def __init__(self, *, partial: bool) -> None:
         super().__init__("Generation image deletion failed.")
@@ -797,23 +905,29 @@ def delete_generation_history(
 
     storage_progress = {"deleted": False}
     try:
-        deleted = delete_generation_for_user(
-            generation,
-            lambda record: _delete_generation_images(record, storage_progress),
-        )
+        context = context_database.get_generation_context(generation_id)
+        if context:
+            if CONTEXT_SERVICE is None:
+                raise GenerationDeleteConflict('Context cleanup is temporarily unavailable.')
+            deleted = CONTEXT_SERVICE.delete(generation_id, current_user.id, progress=storage_progress)
+        else:
+            deleted = delete_generation_for_user(
+                generation,
+                lambda record: _delete_generation_images(record, storage_progress),
+            )
     except ValueError as exc:
         logger.warning("Generation deletion rejected unsafe image keys: generation_id=%s user_id=%s", generation_id, current_user.id)
         return JSONResponse(status_code=409, content={
             "success": False, "error_code": "unsafe_image_keys", "partial_deletion": False,
             "detail": "历史图片归属无法确认，已保留记录，请联系管理员。",
         })
-    except GenerationDeleteConflict as exc:
+    except (GenerationDeleteConflict, StageBusy) as exc:
         logger.warning("Generation deletion conflict: generation_id=%s user_id=%s error=%s", generation_id, current_user.id, exc)
         return JSONResponse(status_code=409, content={
             "success": False, "error_code": "record_changed", "partial_deletion": storage_progress["deleted"],
             "detail": "历史记录已变化，请刷新后重试。",
         })
-    except GenerationImageDeleteError:
+    except (GenerationImageDeleteError, TosStorageError, TosStorageConfigError):
         logger.exception("Generation image deletion failed: generation_id=%s user_id=%s", generation_id, current_user.id)
         return JSONResponse(status_code=502, content={
             "success": False, "error_code": "storage_delete_failed",
@@ -907,8 +1021,10 @@ async def generate(
     front_data = await _read_image(front_image, "请上传服装正面图。")
     back_data = await _read_image(back_image, "请上传服装背面图。") if back_image else None
 
+    context_stage, context_committed = None, False
     try:
         _require_sufficient_disk_space("sync", current_user.id)
+        context_stage = _begin_context(current_user.id, front_data, back_data)
         result = await _generate_product_assets(front_data, back_data, brand_mode)
 
         if not _is_complete_generation_success(result):
@@ -925,12 +1041,16 @@ async def generate(
         for index, image_url in enumerate(saved_image_urls, start=1):
             result[f"data{index}"] = image_url
 
+        await _register_context(context_stage, current_user.id, None, saved_image_urls, result)
         generation_record, updated_user = _create_successful_generation_history_and_decrement_credit(
             user_id=current_user.id,
             image_urls=saved_image_urls,
             marketing=result.get("marketing"),
         )
 
+        context_committed = True
+        _wake_contexts()
+        _wake_inspections()
         result["user"] = public_user(updated_user)
         result["remaining_credits"] = updated_user.remaining_credits
         result["generation_id"] = generation_record.generation_id
@@ -958,6 +1078,9 @@ async def generate(
     except Exception as exc:
         logger.exception("Unexpected generation error")
         raise HTTPException(status_code=500, detail="生成失败，请稍后重试。") from exc
+    finally:
+        if not context_committed:
+            _abandon_context(context_stage)
 
 
 def _require_generation_allowed(user_id: int) -> User:
@@ -1090,9 +1213,11 @@ async def _run_generate_task(
     task["status"] = "running"
     logger.info("Generation task started: task_id=%s user_id=%s", task_id, user_id)
 
+    context_stage, context_committed = None, False
     try:
         _require_generation_allowed(user_id)
         _require_sufficient_disk_space(task_id, user_id)
+        context_stage = _begin_context(user_id, front_data, back_data)
 
         result = await _generate_product_assets(front_data, back_data, brand_mode)
 
@@ -1110,12 +1235,16 @@ async def _run_generate_task(
         for index, image_url in enumerate(saved_image_urls, start=1):
             result[f"data{index}"] = image_url
 
+        await _register_context(context_stage, user_id, task_id, saved_image_urls, result)
         generation_record, updated_user = _create_successful_generation_history_and_decrement_credit(
             user_id=user_id,
             image_urls=saved_image_urls,
             marketing=result.get("marketing"),
         )
 
+        context_committed = True
+        _wake_contexts()
+        _wake_inspections()
         result["user"] = public_user(updated_user)
         result["remaining_credits"] = updated_user.remaining_credits
         result["generation_id"] = generation_record.generation_id
@@ -1138,6 +1267,9 @@ async def _run_generate_task(
             type(exc).__name__,
             exc,
         )
+    finally:
+        if not context_committed:
+            _abandon_context(context_stage)
 
 
 async def _generate_product_assets(
@@ -1148,7 +1280,12 @@ async def _generate_product_assets(
     generation_result = await AI_ORCHESTRATOR.generate_product_assets(
         GenerationRequest(front_image=front_data, back_image=back_data, brand_mode=brand_mode)
     )
-    return generation_result.to_api_response()
+    result = _GenerationPayload(generation_result.to_api_response())
+    try:
+        result.context_snapshot = generation_result.provider_metadata.get('generation_context', {})
+    except Exception:
+        result.context_snapshot = {}
+    return result
 
 
 def _generation_task_error_message(exc: Exception) -> str:
@@ -2178,3 +2315,54 @@ async def _read_image(file: UploadFile | None, missing_message: str) -> Generati
         content_type=file.content_type or "application/octet-stream",
         data=data,
     )
+
+
+class _GenerationPayload(dict):
+    """Internal snapshot is an attribute, never a public API dictionary key."""
+    context_snapshot = None
+
+
+def _begin_context(user_id, front, back):
+    try:
+        return CONTEXT_SERVICE.begin(user_id, front, back) if CONTEXT_SERVICE else None
+    except Exception:
+        logger.warning('Original staging unavailable: user_id=%s', user_id)
+        return None
+
+
+async def _register_context(stage_id, user_id, task_id, urls, result):
+    if not stage_id or CONTEXT_SERVICE is None:
+        return
+    try:
+        generation_id, _ = _generation_image_keys_from_urls(user_id, urls)
+        await asyncio.to_thread(CONTEXT_SERVICE.register, stage_id, generation_id, user_id,
+                                task_id, getattr(result, 'context_snapshot', None) or {})
+    except Exception:
+        logger.warning('Original context registration failed: user_id=%s', user_id)
+        _abandon_context(stage_id)
+
+
+def _wake_contexts():
+    if CONTEXT_SERVICE:
+        CONTEXT_SERVICE.wake.set()
+
+
+def _abandon_context(stage_id):
+    if stage_id and CONTEXT_SERVICE:
+        try:
+            CONTEXT_SERVICE.abandon(stage_id)
+        except Exception:
+            logger.warning('Original staging cleanup deferred.')
+
+
+@app.get('/api/generations/{generation_id}/originals/{role}')
+def original_image(generation_id: str, role: str, current_user: User = Depends(require_current_user)):
+    if CONTEXT_SERVICE is None:
+        raise HTTPException(status_code=503, detail='原图读取暂不可用。')
+    try:
+        content, mime = CONTEXT_SERVICE.read_original(generation_id, current_user.id, role)
+        return Response(content, media_type=mime, headers={'Cache-Control': 'private, no-store'})
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(status_code=404, detail='原图不存在或尚未保存。') from None
+    except Exception:
+        raise HTTPException(status_code=502, detail='原图读取失败，请稍后重试。') from None

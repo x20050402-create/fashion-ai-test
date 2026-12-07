@@ -1,4 +1,7 @@
 import os
+import hashlib
+import re
+import time
 from dataclasses import dataclass
 
 
@@ -162,3 +165,86 @@ def _is_tos_missing_object_error(exc: Exception) -> bool:
     return code in {"nosuchkey", "nosuchobject"} or (
         getattr(exc, "status_code", None) == 404 and code == "notfound"
     )
+
+
+def build_original_object_key(user_id, generation_id, role, extension):
+    if (int(user_id) <= 0 or not re.fullmatch('[0-9a-f]{32}',generation_id)
+            or role not in ('front','back') or extension not in ('jpg','png','webp')):
+        raise ValueError('Invalid original image identity.')
+    return f'original_images/{user_id}/{generation_id}/{role}.{extension}'
+
+
+class OriginalUploadUncertain(TosStorageError):
+    """A failed PUT may still be committing remotely; never release deletion protection."""
+
+
+class OriginalUploadRejected(TosStorageError):
+    """A definitive service rejection, with no remotely pending write."""
+
+
+class OriginalImageStorage(TosStorageClient):
+    """Dedicated bounded transport; generated-image transport is unchanged."""
+    @property
+    def client(self):
+        if self._client is None:
+            import tos
+            self._client = tos.TosClientV2(self.config.access_key,self.config.secret_key,
+                self.config.endpoint,self.config.region,connection_time=5,socket_timeout=15,max_retry_count=0)
+        return self._client
+
+    def prepare(self):
+        # Validate/construct the SDK before recording that a PUT may be in flight.
+        self.client
+
+    def put_image(self, object_key, image_bytes, content_type):
+        client = self.client  # Configuration failure occurs before a PUT is attempted.
+        try:
+            client.put_object(self.config.bucket,object_key,content=image_bytes,content_type=content_type)
+        except Exception as exc:
+            from tos.exceptions import TosServerError
+            # Only explicit precondition/authentication/validation rejections.
+            # Timeouts, transport failures and 5xx remain ambiguous.
+            if (isinstance(exc, TosServerError) and exc.status_code in (400,401,403,404,405,413)
+                    and exc.code in {'AccessDenied','InvalidAccessKeyId','SignatureDoesNotMatch',
+                                     'InvalidArgument','InvalidRequest','NoSuchBucket',
+                                     'MethodNotAllowed','EntityTooLarge'}):
+                raise OriginalUploadRejected('Original PUT rejected.') from exc
+            raise OriginalUploadUncertain('Original PUT outcome unknown.') from exc
+
+    def read_verified(self, object_key, expected_bytes, expected_sha256):
+        if not 0 < expected_bytes <= 15 * 1024 * 1024:
+            raise TosStorageError('Invalid original size.')
+        output = None
+        try:
+            output = self.client.get_object(self.config.bucket,object_key)
+            digest, count, chunks = hashlib.sha256(), 0, []
+            deadline = time.monotonic() + 30
+            while True:
+                chunk = output.read(64 * 1024)
+                if time.monotonic() > deadline:
+                    raise TosStorageError('Original GET deadline exceeded.')
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > expected_bytes:
+                    raise TosStorageError('Original length mismatch.')
+                digest.update(chunk)
+                chunks.append(chunk)
+            if count != expected_bytes or digest.hexdigest() != expected_sha256:
+                raise TosStorageError('Original SHA-256 mismatch.')
+            return b''.join(chunks)
+        except TosStorageError:
+            raise
+        except Exception as exc:
+            raise TosStorageError('Original GET verification failed.') from exc
+        finally:
+            # SDK output has no public close; close its response stream if provided.
+            closer = getattr(output,'close',None)
+            if closer is None:
+                closer = getattr(getattr(getattr(output,'content',None),'resp',None),'close',None)
+            if closer:
+                closer()
+
+    def close(self):
+        if self._client is not None:
+            self._client.close()
