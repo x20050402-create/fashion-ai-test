@@ -19,7 +19,7 @@ from .diagnostics import diagnostic, read_error_diagnostic
 
 MAX_REQUEST_BYTES = 19_000_000  # Includes JSON/base64 overhead, below inline request cap.
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-PROMPT_VERSION = 'photography_director.vision.v6-draft'
+PROMPT_VERSION = 'photography_director.vision.v7-draft'
 REQUEST_VERSION = 'photography_director.request.v2'
 SYSTEM_PROMPT = '''你是独立的服装电商视觉观察工具，只输出 observations JSON，不输出最终质量结论。
 检查顺序 P0 商品真实性、P1 四图商品一致性、P2 模特、P3 摄影质量。
@@ -41,10 +41,11 @@ set.model_identity 比较图1、图3、图4的可见面部特征；正常背面�
 动作自然度可按图观察，但缺少实际动作约束时，不能声称符合既定动作要求。资料缺失或看不清不得用 HIGH/MATCH 填满检查项。
 不要从外观推断真实面料成分。明确可见的不一致不因图片美观而忽略。
 逐个返回 required_checks 全部69项，每项简短说明图片位置及来源；不能定位则 location_uncertain=true。
-source_guide 是服务端给出的图片角色对照；引用 source_id 时按该对照区分原商品图与生成图。只有实际看见的内容才标 visible=true；只引用 available_sources 中的 source_id。
+source_guide 是服务端给出的图片角色对照；引用 source_id 时按该对照区分原商品图与生成图。visible 只表示是否实际看见图片像素，适用于 image_N 与 original_front/back；文字型来源按是否实际加载、读取并逐项引用判断，不要因为它不是图片而标成不可用；只引用 available_sources 中的 source_id。
 证据引用是逐项要求，不能只在文字中说“与原图一致”。source_id=image_1～image_4只代表生成图，不代表商品原图；商品正面和背面原图必须分别引用 original_front、original_back。
 每个单图商品真实性检查（P0）如判断 MATCH，evidence 必须同时包含该项对应的生成图 image_N，以及实际可见且相关的商品原图 original_front 或 original_back，均标 visible=true。背面结构检查 image.front_back 的图2必须引用 original_back；若对应原图未提供、不可见或无法确认结构，则返回 UNVERIFIABLE/UNKNOWN。
-每个单图背景检查如判断符合摄影规划，evidence 必须同时包含目标生成图 image_N 与 photography_plan，并分别说明可见依据；没有摄影规划、或规划与图片无法对应时返回 UNVERIFIABLE/UNKNOWN，不得只依据背景相似或整洁判符合规划。
+每个单图背景检查如判断符合摄影规划，evidence 必须同时包含目标生成图 image_N 与文字来源 photography_plan，并分别说明图片上的可见依据和规划中的对应要求；后端检查图片可见性并核验文字来源已加载且被引用。没有摄影规划、或规划与图片无法对应时返回 UNVERIFIABLE/UNKNOWN，不得只依据背景相似或整洁判符合规划。
+四图模特体型检查 set.model_body 的 model_reference 是 snapshots.selection.model.body_type 中保存的文字要求，不是模特照片。只有该文字要求确实存在时才引用，并说明四张适用生成图与文字要求的对应观察；后端通过检查文字来源已加载且被引用来判定资料覆盖，不要求文字来源标为图片可见。
 四图商品一致性检查 set.* 必须引用每张适用生成图的 source_id，并说明该图上实际可见的比较依据；不能遗漏适用角度，也不能把“图1”当作 original_front。无法看清的角度不得用其他图片替代，须返回 UNVERIFIABLE/UNKNOWN。
 MATCH 使用 INFO；MISMATCH 使用 MINOR/MAJOR/CRITICAL；不确定使用 UNVERIFIABLE 与 UNKNOWN。
 只给出 HIGH/MEDIUM/LOW/UNKNOWN 定性置信，不编造数字阈值、百分比或坐标。

@@ -28,6 +28,9 @@ def _assess(observation, rule, available, normal_back=False):
         return 'REVIEW', 'UNCERTAIN_EVIDENCE'
     if any(e.source_id not in available for e in observation.evidence):
         return 'REVIEW', 'UNAVAILABLE_EVIDENCE_REFERENCE'
+    cited = {e.source_id for e in observation.evidence}
+    # `visible` describes pixels only. Text snapshots (plans, body descriptions,
+    # prompts) are checked for trusted availability and an explicit citation.
     visible = {e.source_id for e in observation.evidence if e.visible}
     images = {f'image_{i}' for i in observation.image_indexes}
     if rule.rule_id == 'set.model_identity' and normal_back:
@@ -45,9 +48,9 @@ def _assess(observation, rule, available, normal_back=False):
         # inputs, beauty scores or an erroneously low severity label.
         if observation.outcome == 'MISMATCH':
             return 'FAIL', 'AUTHENTICITY_MISMATCH'
-    if rule.rule_id == 'image.background' and 'photography_plan' not in visible:
+    if rule.rule_id == 'image.background' and 'photography_plan' not in cited:
         return 'REVIEW', 'PLANNING_EVIDENCE_REQUIRED'
-    if rule.rule_id == 'set.model_body' and 'model_reference' not in visible:
+    if rule.rule_id == 'set.model_body' and 'model_reference' not in cited:
         return 'REVIEW', 'MODEL_REFERENCE_REQUIRED'
     if observation.outcome == 'MISMATCH':
         return ('FAIL' if observation.severity in {'CRITICAL', 'MAJOR'} else 'WARNING'), 'CONFIRMED_MISMATCH'
@@ -98,9 +101,9 @@ def _review_reason(reason_code, available):
             return '本次未加载可用的商品背面原图，无法核对生成背面结构。'
         return '模型没有把商品背面原图列为图2背面结构的可见依据。'
     if reason_code == 'PLANNING_EVIDENCE_REQUIRED':
-        return '模型没有把本次摄影规划列为背景检查的可见依据；背景相似不等于符合规划。'
+        return '模型没有引用本次已加载的摄影规划；背景相似不等于符合规划。'
     if reason_code == 'MODEL_REFERENCE_REQUIRED':
-        return '模型没有把本次模特体型参考列为可见依据，无法确认是否符合该参考。'
+        return '模型没有引用本次已加载的模特体型文字参考，无法确认是否符合该要求。'
     if reason_code == 'CHECK_MISSING':
         return '模型没有返回此项检查结果，需补充检查后才能判断。'
     return None

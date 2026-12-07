@@ -134,7 +134,7 @@ class InspectionRulesTests(unittest.TestCase):
         check = next(c for c in report['image_results'][2]['checks'] if c['rule_id'] == 'image.background')
         self.assertEqual(check['status'], 'REVIEW')
         self.assertEqual(check['reason_code'], 'PLANNING_EVIDENCE_REQUIRED')
-        self.assertIn('没有把本次摄影规划列为', check['reason'])
+        self.assertIn('没有引用本次已加载的摄影规划', check['reason'])
         self.assertEqual(report['available_sources'], sorted(self.available))
         self.assertEqual(report['missing_sources'], sorted(set(SOURCE_IDS) - self.available))
 
@@ -325,6 +325,25 @@ class InspectionRulesTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.payload = complete_payload(); self.row(rule)['evidence'].pop()
                 self.assertEqual(self.report()['overall_status'], 'REVIEW')
+
+    def test_text_references_do_not_need_image_visibility_flag(self):
+        for rule, source in (('image.background', 'photography_plan'), ('set.model_body', 'model_reference')):
+            with self.subTest(rule=rule):
+                self.payload = complete_payload()
+                evidence = next(e for e in self.row(rule)['evidence'] if e['source_id'] == source)
+                evidence['visible'] = False  # Text sources have no image pixels to mark visible.
+                check = next(c for c in self.report()['cross_image_results'] if c['rule_id'] == rule) if rule == 'set.model_body' else next(
+                    c for c in self.report()['image_results'][0]['checks'] if c['rule_id'] == rule)
+                self.assertEqual(check['status'], 'PASS')
+
+    def test_available_text_model_reference_must_still_be_cited(self):
+        row = self.row('set.model_body')
+        row['evidence'] = [e for e in row['evidence'] if e['source_id'] != 'model_reference']
+        report = self.report()
+        check = next(c for c in report['cross_image_results'] if c['rule_id'] == 'set.model_body')
+        self.assertEqual(check['status'], 'REVIEW')
+        self.assertEqual(check['reason_code'], 'MODEL_REFERENCE_REQUIRED')
+        self.assertIn('没有引用本次已加载的模特体型文字参考', check['reason'])
 
     def test_issue_preserves_image_location_evidence_and_uncertainty(self):
         row = self.mismatch('image.details', 3)

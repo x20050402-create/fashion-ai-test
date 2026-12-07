@@ -33,7 +33,7 @@ vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 const makeRow=(status)=>({inspection_id:'inspection-test',generation_id:gid,state_version:4,inspection_status:status,report:null,can_retry:false});
 function makeReport(status) {
- const check={priority:'P0',severity:'MAJOR',status:'REVIEW',reason:'<img src=x onerror=alert(1)>',location:'胸前',location_uncertain:true,confidence_level:'UNKNOWN',evidence:[{source_id:'original_front',visible:true,detail:'原图证据'}]};
+ const check={priority:'P0',severity:'MAJOR',status:'REVIEW',reason:'<img src=x onerror=alert(1)>',location:'胸前',location_uncertain:true,confidence_level:'UNKNOWN',evidence:[{source_id:'original_front',visible:true,detail:'原图证据'},{source_id:'model_reference',visible:false,detail:'文字体型要求'}]};
  return {overall_status:status,product_authenticity_status:'REVIEW',inspection_summary:'合成测试结果',available_sources:['original_front','image_1','image_2','image_3','image_4'],missing_sources:['garment_lock','model_reference','original_back'],manual_review_required:true,detected_issues:[check],image_results:[1,2,3,4].map(i=>({image_index:i,status:'REVIEW',product_authenticity_status:'REVIEW',photography_quality_status:'PASS',checks:[check]})),cross_image_results:[check]};
 }
 (async()=>{
@@ -54,6 +54,8 @@ function makeReport(status) {
    assert(text(panel).includes('本次实际送入质检的资料')); assert(text(panel).includes('商品正面原图'));
    assert(text(panel).includes('商品保护资料')); assert(text(panel).includes('模特体型描述'));
    assert(text(panel).includes('位置不确定')); assert(text(panel).includes('原图证据'));
+   assert(text(panel).includes('依据：模特体型描述 — 文字体型要求'));
+   assert(!text(panel).includes('模特体型描述（不可见）'));
    const links=all(panel).filter(x=>x.tag==='a'); assert.equal(links.length,1); assert.equal(links[0].href,`/api/generations/${gid}/originals/front`);
    assert.equal(all(panel).filter(x=>x.tag==='summary'&&/^图[1-4]/.test(x.textContent)).length,4);
    assert.equal(timers.size,0); stop();

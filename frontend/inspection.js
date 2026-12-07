@@ -22,6 +22,10 @@
     return node('span', labels[safe], `inspection-badge inspection-${safe.toLowerCase()}`);
   }
 
+  function isImageSource(sourceId) {
+    return sourceId === 'original_front' || sourceId === 'original_back' || /^image_[1-4]$/.test(sourceId || '');
+  }
+
   function issue(check) {
     const item = node('li', '', 'inspection-issue');
     const imageLabel = (check.image_indexes || []).map(i => `图${i}`).join('、');
@@ -35,7 +39,8 @@
     item.appendChild(node('p', `位置：${check.location || '待确认'}${check.location_uncertain ? '（位置不确定）' : ''}`));
     item.appendChild(node('p', `模型判断可信程度：${confidence[check.confidence_level] || '无法确认'}`));
     for (const evidence of (Array.isArray(check.evidence) ? check.evidence : [])) {
-      item.appendChild(node('p', `依据：${sources[evidence.source_id] || '参考资料'}${evidence.visible ? '' : '（不可见）'} — ${evidence.detail || '待核对'}`, 'inspection-evidence'));
+      const notVisible = isImageSource(evidence.source_id) && !evidence.visible ? '（不可见）' : '';
+      item.appendChild(node('p', `依据：${sources[evidence.source_id] || '参考资料'}${notVisible} — ${evidence.detail || '待核对'}`, 'inspection-evidence'));
     }
     return item;
   }

@@ -65,6 +65,8 @@ class InspectionVisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('source_id=image_1～image_4只代表生成图，不代表商品原图', instruction)
         self.assertIn('每个单图商品真实性检查（P0）', instruction)
         self.assertIn('四图商品一致性检查 set.* 必须引用每张适用生成图', instruction)
+        self.assertIn('visible 只表示是否实际看见图片像素', instruction)
+        self.assertIn('model_reference 是 snapshots.selection.model.body_type 中保存的文字要求，不是模特照片', instruction)
         snap = data['snapshots']
         self.assertEqual(snap['executed_prompts']['2']['prompt'], 'ACTUAL_PROMPT_2')
         self.assertEqual(snap['selection']['footwear']['shoe_name'], 'Synthetic Shoe')
@@ -125,7 +127,7 @@ class InspectionVisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c['rule_id'] == 'image.gaze' for c in data['required_checks']))
         self.assertNotIn('image.gaze', json.dumps(body['generationConfig']['responseJsonSchema']))
         self.assertEqual(len(data['required_checks']), 69)
-        self.assertEqual(result.metrics['prompt_version'], 'photography_director.vision.v6-draft')
+        self.assertEqual(result.metrics['prompt_version'], 'photography_director.vision.v7-draft')
 
     async def test_untrusted_prompt_stays_in_data_not_system_instruction(self):
         snapshots = json.loads(self.bundle.snapshots_json)
