@@ -117,6 +117,27 @@ class InspectionRulesTests(unittest.TestCase):
         row['evidence'][0]['visible'] = False
         self.assertEqual(self.report()['overall_status'], 'REVIEW')
 
+    def test_review_explains_missing_original_citation_and_preserves_model_observation(self):
+        row = self.row('image.color', 3)
+        row['evidence'] = [e for e in row['evidence'] if e['source_id'] != 'original_front']
+        report = self.report()
+        check = next(c for c in report['image_results'][2]['checks'] if c['rule_id'] == 'image.color')
+        self.assertEqual(check['status'], 'REVIEW')
+        self.assertEqual(check['reason_code'], 'ORIGINAL_EVIDENCE_NOT_VISIBLE')
+        self.assertIn('没有把可用的商品正面或背面原图列为', check['reason'])
+        self.assertEqual(check['observation_reason'], 'Synthetic matching observation, not human labelled image evidence.')
+
+    def test_background_review_explains_missing_plan_citation_and_report_lists_loaded_sources(self):
+        row = self.row('image.background', 3)
+        row['evidence'] = [e for e in row['evidence'] if e['source_id'] != 'photography_plan']
+        report = self.report()
+        check = next(c for c in report['image_results'][2]['checks'] if c['rule_id'] == 'image.background')
+        self.assertEqual(check['status'], 'REVIEW')
+        self.assertEqual(check['reason_code'], 'PLANNING_EVIDENCE_REQUIRED')
+        self.assertIn('没有把本次摄影规划列为', check['reason'])
+        self.assertEqual(report['available_sources'], sorted(self.available))
+        self.assertEqual(report['missing_sources'], sorted(set(SOURCE_IDS) - self.available))
+
     def test_unverifiable_angle_not_treated_as_mismatch(self):
         self.row('image.details', 3).update(outcome='UNVERIFIABLE', reason='Hidden by viewing angle.')
         self.assertEqual(self.report()['overall_status'], 'REVIEW')

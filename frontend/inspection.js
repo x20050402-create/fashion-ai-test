@@ -29,8 +29,11 @@
     const heading = node('p', `${imageLabel ? imageLabel + ' · ' : ''}${checkLabel} · ${severity[check.severity] || '提示'} `);
     heading.appendChild(badge(check.status));
     item.append(heading, node('p', typeof check.reason === 'string' ? check.reason : '需核对资料。'));
+    if (typeof check.observation_reason === 'string' && check.observation_reason !== check.reason) {
+      item.appendChild(node('p', `模型原始判断：${check.observation_reason}`, 'inspection-evidence'));
+    }
     item.appendChild(node('p', `位置：${check.location || '待确认'}${check.location_uncertain ? '（位置不确定）' : ''}`));
-    item.appendChild(node('p', `判断可信程度：${confidence[check.confidence_level] || '无法确认'}`));
+    item.appendChild(node('p', `模型判断可信程度：${confidence[check.confidence_level] || '无法确认'}`));
     for (const evidence of (Array.isArray(check.evidence) ? check.evidence : [])) {
       item.appendChild(node('p', `依据：${sources[evidence.source_id] || '参考资料'}${evidence.visible ? '' : '（不可见）'} — ${evidence.detail || '待核对'}`, 'inspection-evidence'));
     }
@@ -66,6 +69,17 @@
     authenticity.appendChild(badge(report.product_authenticity_status));
     panel.append(summary, authenticity, node('p', report.inspection_summary || ''));
     const missing = Array.isArray(report.missing_sources) ? report.missing_sources : [];
+    if (Array.isArray(report.available_sources)) {
+      const inputs = node('details', '', 'inspection-group');
+      inputs.appendChild(node('summary', `本次实际送入质检的资料（${report.available_sources.length}项）`));
+      const provided = report.available_sources.map(key => sources[key] || '参考资料');
+      inputs.appendChild(node('p', provided.length ? provided.join('、') : '没有可用输入资料。', 'inspection-note'));
+      if (missing.length) {
+        const absent = missing.map(key => sources[key] || '参考资料');
+        inputs.appendChild(node('p', `本次未加载：${absent.join('、')}`, 'inspection-note'));
+      }
+      panel.appendChild(inputs);
+    }
     if (Array.isArray(report.coverage_notes)) {
       if (report.coverage_notes.length) {
         const scope = node('details', '', 'inspection-group');

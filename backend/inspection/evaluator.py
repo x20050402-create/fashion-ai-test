@@ -77,6 +77,35 @@ def _scope(key, indexes, observation, available, observations):
     return None
 
 
+def _review_reason(reason_code, available):
+    """Explain deterministic review gates without contradicting model claims."""
+    if reason_code == 'GENERATED_SOURCE_MISSING':
+        return '本次检查没有可用的目标生成图，无法完成此项核对。'
+    if reason_code == 'UNVERIFIABLE':
+        return '模型判断该项无法从当前图片可靠确认；这不代表已发现缺陷。'
+    if reason_code == 'UNCERTAIN_EVIDENCE':
+        return '模型将此项标记为低置信或无法确认；这不代表已发现缺陷。'
+    if reason_code == 'UNAVAILABLE_EVIDENCE_REFERENCE':
+        return '模型引用了本次未加载的资料来源，无法据此核验。'
+    if reason_code == 'GENERATED_EVIDENCE_NOT_VISIBLE':
+        return '模型没有为此项提供全部目标生成图的可见依据；仅有文字结论不足以自动通过。'
+    if reason_code == 'ORIGINAL_EVIDENCE_NOT_VISIBLE':
+        if not available & {'original_front', 'original_back'}:
+            return '本次没有加载可用的商品正面或背面原图，无法确认生成图与商品是否一致。'
+        return '模型没有把可用的商品正面或背面原图列为此项可见依据；“与原图一致”的文字结论不足以自动通过。'
+    if reason_code == 'BACK_REFERENCE_REQUIRED':
+        if 'original_back' not in available:
+            return '本次未加载可用的商品背面原图，无法核对生成背面结构。'
+        return '模型没有把商品背面原图列为图2背面结构的可见依据。'
+    if reason_code == 'PLANNING_EVIDENCE_REQUIRED':
+        return '模型没有把本次摄影规划列为背景检查的可见依据；背景相似不等于符合规划。'
+    if reason_code == 'MODEL_REFERENCE_REQUIRED':
+        return '模型没有把本次模特体型参考列为可见依据，无法确认是否符合该参考。'
+    if reason_code == 'CHECK_MISSING':
+        return '模型没有返回此项检查结果，需补充检查后才能判断。'
+    return None
+
+
 def evaluate(inspection_id, generation_id, available_sources, payload):
     """Available sources must be supplied by a trusted future backend reader,
     never inferred from model claims or merely from a stored TOS key.
@@ -104,9 +133,12 @@ def evaluate(inspection_id, generation_id, available_sources, payload):
                        'evidence': [e.to_dict() for e in observation.evidence] if observation and not scope else []})
         if key == 'set.model_identity' and _normal_back(available, observations):
             checks[-1]['scope_note'] = '仅比较图1、图3、图4的可见面部；正常背面图2不要求面部证据。'
-        if status == 'REVIEW' and reason_code == 'GENERATED_EVIDENCE_NOT_VISIBLE':
-            checks[-1]['observation_reason'] = checks[-1]['reason']
-            checks[-1]['reason'] = '模型未提供全部适用图片的可见对照依据，需人工复核；不能仅凭“一致”的概括判断通过。'
+        if status == 'REVIEW':
+            explanation = _review_reason(reason_code, available)
+            if explanation:
+                if observation:
+                    checks[-1]['observation_reason'] = checks[-1]['reason']
+                checks[-1]['reason'] = explanation
     image_results = []
     for index in range(1, 5):
         single = [c for c in checks if c['image_indexes'] == [index]]
@@ -143,6 +175,7 @@ def evaluate(inspection_id, generation_id, available_sources, payload):
             'manual_review_required': any(c['status'] == 'REVIEW' for c in checks),
             'confidence_level': 'UNKNOWN' if any(c['status'] == 'REVIEW' for c in checks) else
                                 ('MEDIUM' if any(c['confidence_level'] == 'MEDIUM' for c in checks) else 'HIGH'),
+            'available_sources': sorted(available),
             'missing_sources': missing,
             'inspection_summary': {'PASS': '本次已检查范围内未发现明确问题；未检查和不适用项目不计为通过。',
                 'WARNING': '发现轻微问题，详见逐项证据。', 'FAIL': '发现有证据支持的质量问题，详见逐项结论。',

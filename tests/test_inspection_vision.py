@@ -52,8 +52,19 @@ class InspectionVisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(parts), 11)
         data = json.loads(parts[0]['text'])
         self.assertEqual(len(data['required_checks']), 69)
+        self.assertEqual(data['source_guide'], [
+            {'source_id': 'original_front', 'role': '用户上传的商品正面原图，用于核对商品实际外观'},
+            {'source_id': 'image_1', 'role': '本次生成结果图1，正面展示'},
+            {'source_id': 'image_2', 'role': '本次生成结果图2，背面展示'},
+            {'source_id': 'image_3', 'role': '本次生成结果图3，侧身展示'},
+            {'source_id': 'image_4', 'role': '本次生成结果图4，动态姿态展示'},
+        ])
         self.assertNotIn('garment_lock', data['available_sources'])
         self.assertNotIn('model_reference', data['available_sources'])
+        instruction = body['systemInstruction']['parts'][0]['text']
+        self.assertIn('source_id=image_1～image_4只代表生成图，不代表商品原图', instruction)
+        self.assertIn('每个单图商品真实性检查（P0）', instruction)
+        self.assertIn('四图商品一致性检查 set.* 必须引用每张适用生成图', instruction)
         snap = data['snapshots']
         self.assertEqual(snap['executed_prompts']['2']['prompt'], 'ACTUAL_PROMPT_2')
         self.assertEqual(snap['selection']['footwear']['shoe_name'], 'Synthetic Shoe')
@@ -114,7 +125,7 @@ class InspectionVisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c['rule_id'] == 'image.gaze' for c in data['required_checks']))
         self.assertNotIn('image.gaze', json.dumps(body['generationConfig']['responseJsonSchema']))
         self.assertEqual(len(data['required_checks']), 69)
-        self.assertEqual(result.metrics['prompt_version'], 'photography_director.vision.v5-draft')
+        self.assertEqual(result.metrics['prompt_version'], 'photography_director.vision.v6-draft')
 
     async def test_untrusted_prompt_stays_in_data_not_system_instruction(self):
         snapshots = json.loads(self.bundle.snapshots_json)

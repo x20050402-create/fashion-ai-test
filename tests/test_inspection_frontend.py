@@ -34,7 +34,7 @@ const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 const makeRow=(status)=>({inspection_id:'inspection-test',generation_id:gid,state_version:4,inspection_status:status,report:null,can_retry:false});
 function makeReport(status) {
  const check={priority:'P0',severity:'MAJOR',status:'REVIEW',reason:'<img src=x onerror=alert(1)>',location:'胸前',location_uncertain:true,confidence_level:'UNKNOWN',evidence:[{source_id:'original_front',visible:true,detail:'原图证据'}]};
- return {overall_status:status,product_authenticity_status:'REVIEW',inspection_summary:'合成测试结果',missing_sources:['garment_lock','model_reference','original_back'],manual_review_required:true,detected_issues:[check],image_results:[1,2,3,4].map(i=>({image_index:i,status:'REVIEW',product_authenticity_status:'REVIEW',photography_quality_status:'PASS',checks:[check]})),cross_image_results:[check]};
+ return {overall_status:status,product_authenticity_status:'REVIEW',inspection_summary:'合成测试结果',available_sources:['original_front','image_1','image_2','image_3','image_4'],missing_sources:['garment_lock','model_reference','original_back'],manual_review_required:true,detected_issues:[check],image_results:[1,2,3,4].map(i=>({image_index:i,status:'REVIEW',product_authenticity_status:'REVIEW',photography_quality_status:'PASS',checks:[check]})),cross_image_results:[check]};
 }
 (async()=>{
  const host=new Element('div');
@@ -51,6 +51,8 @@ function makeReport(status) {
    const target=new Element('div'); stop=window.PhotographyInspection.mount(target,gid); await tick();
    panel=target.children[0]; assert(text(panel).includes(label)); assert(text(panel).includes('人工复核清单'));
    assert(text(panel).includes('<img src=x onerror=alert(1)>')); assert(!all(panel).some(x=>x.tag==='img'));
+   assert(text(panel).includes('本次实际送入质检的资料')); assert(text(panel).includes('商品正面原图'));
+   assert(text(panel).includes('商品保护资料')); assert(text(panel).includes('模特体型描述'));
    assert(text(panel).includes('位置不确定')); assert(text(panel).includes('原图证据'));
    const links=all(panel).filter(x=>x.tag==='a'); assert.equal(links.length,1); assert.equal(links[0].href,`/api/generations/${gid}/originals/front`);
    assert.equal(all(panel).filter(x=>x.tag==='summary'&&/^图[1-4]/.test(x.textContent)).length,4);
@@ -63,7 +65,7 @@ function makeReport(status) {
  reply={success:true,enabled:false,inspection:{...makeRow('COMPLETED'),report:scoped}};
  const scopedHost=new Element('div'); stop=window.PhotographyInspection.mount(scopedHost,gid); await tick();
  assert(text(scopedHost).includes('检查范围说明')); assert(text(scopedHost).includes('不计入人工复核'));
- assert(!text(scopedHost).includes('人工复核清单')); assert(!text(scopedHost).includes('商品保护资料'));
+ assert(!text(scopedHost).includes('人工复核清单'));
  assert(text(scopedHost).includes('不适用：背面面部不适用')); assert(text(scopedHost).includes('未检查：未核对背景规划'));
  assert.equal(all(scopedHost).filter(x=>x.tag==='summary'&&/^图[1-4]/.test(x.textContent)).length,4); stop();
  const error={...makeRow('ERROR'),can_retry:true,error_code:'CALL_OUTCOME_UNKNOWN'};
