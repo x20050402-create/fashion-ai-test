@@ -1,5 +1,13 @@
 # AI 服装电商智能生成助手测试网站
 
+## 项目演示
+
+[![衣图智造演示封面](docs/demo/yitu-demo.jpg)](docs/demo/yitu-demo.mp4)
+
+[观看或下载 48 秒演示（MP4）](docs/demo/yitu-demo.mp4)
+
+演示包含服装参考图上传、多角度模特图生成、文案输出和生成结果复核。
+
 ## 本地开发启动
 
 ```bash
